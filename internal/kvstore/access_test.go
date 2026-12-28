@@ -57,6 +57,27 @@ func TestLockAndCompactionKeepAccess(t *testing.T) {
 	}
 }
 
+// Otherwise writes would keep failing after the data file is writable again.
+func TestLockStaysUsableForReadOnlyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.log")
+	if err := os.WriteFile(path, []byte("a\t1\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := Open(path, DefaultCompactionConfig(), StorageConfig{Format: "text"}); err == nil { // As root
+		_ = store.Close()
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Errorf("lock file has mode %o, want 600", perm)
+	}
+}
+
 func TestReadOnlyStore(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("MOZ_DATA_DIR", dir)

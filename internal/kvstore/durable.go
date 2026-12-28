@@ -137,14 +137,16 @@ func openLockFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = copyAccess(file, path) // Fails if the lock file belongs to another user
+	// The owner can always write, or a data file that was read-only for a while
+	// would leave a lock file that nobody can open any more
+	_ = copyAccess(file, path, 0600) // Fails if the lock file belongs to another user
 	return file, nil
 }
 
-// copyAccess gives file the permissions of the file at path, if that exists, and
-// its owner and group as far as this process may do that. It never lets a group
-// in that has no access to the file at path.
-func copyAccess(file *os.File, path string) error {
+// copyAccess gives file the permissions of the file at path, if that exists, plus
+// those in extra, and its owner and group as far as this process may do that. It
+// never lets a group in that has no access to the file at path.
+func copyAccess(file *os.File, path string, extra os.FileMode) error {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -156,7 +158,7 @@ func copyAccess(file *os.File, path string) error {
 	if !copyOwner(file, info) {
 		perm &^= 0070
 	}
-	return file.Chmod(perm) // Unlike the mode of OpenFile, not subject to the umask
+	return file.Chmod(perm | extra) // Unlike the mode of OpenFile, not subject to the umask
 }
 
 // prepareLogFile creates the file at path if needed, checks that it is a text
@@ -370,7 +372,7 @@ func writeTempFile(path, target string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := copyAccess(file, target); err != nil {
+	if err := copyAccess(file, target, 0); err != nil {
 		_ = file.Close()
 		return err
 	}
