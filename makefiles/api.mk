@@ -27,50 +27,14 @@ server:
 	@echo "⚠️  Ctrl+C で停止"
 	@./bin/moz-server --port 8080 --demo
 
-# REST API Integration Test  
+# REST API Integration Test
 test-api:
 	@echo "🧪 REST API統合テスト実行中..."
-	@echo "📦 moz-serverをビルド中..."
 	@go build -o bin/moz-server ./cmd/moz-server
-	@echo "🚀 テスト用サーバー起動中..."
-	@DATA_DIR=$$(mktemp -d); \
-	trap 'rm -rf "$$DATA_DIR"' EXIT; \
-	./bin/moz-server --port 8081 --demo --data "$$DATA_DIR/moz.log" & \
-	SERVER_PID=$$!; \
-	echo "⏳ サーバー起動待機中..."; \
-	sleep 3; \
-	echo "🔗 テスト実行中..."; \
-	if SERVER_PORT=8081 ./scripts/simple_api_test.sh; then \
-		echo "✅ REST API統合テスト完了"; \
-		kill $$SERVER_PID 2>/dev/null || true; \
-		wait $$SERVER_PID 2>/dev/null || true; \
-	else \
-		echo "❌ REST API統合テスト失敗"; \
-		kill $$SERVER_PID 2>/dev/null || true; \
-		wait $$SERVER_PID 2>/dev/null || true; \
-		exit 1; \
-	fi
+	@./scripts/with_test_server.sh ./scripts/simple_api_test.sh
 
 # Comprehensive REST API Test (all endpoints)
 test-api-full:
 	@echo "🧪 包括的REST API統合テスト実行中..."
-	@echo "📦 moz-serverをビルド中..."
 	@go build -o bin/moz-server ./cmd/moz-server
-	@echo "🚀 テスト用サーバー起動中..."
-	@DATA_DIR=$$(mktemp -d); \
-	trap 'rm -rf "$$DATA_DIR"' EXIT; \
-	./bin/moz-server --port 8082 --demo --data "$$DATA_DIR/moz.log" & \
-	SERVER_PID=$$!; \
-	echo "⏳ サーバー起動待機中..."; \
-	sleep 3; \
-	echo "🔗 包括的テスト実行中..."; \
-	if SERVER_PORT=8082 ./scripts/test_rest_api.sh; then \
-		echo "✅ 包括的REST API統合テスト完了"; \
-		kill $$SERVER_PID 2>/dev/null || true; \
-		wait $$SERVER_PID 2>/dev/null || true; \
-	else \
-		echo "❌ 包括的REST API統合テスト失敗"; \
-		kill $$SERVER_PID 2>/dev/null || true; \
-		wait $$SERVER_PID 2>/dev/null || true; \
-		exit 1; \
-	fi
+	@./scripts/with_test_server.sh ./scripts/test_rest_api.sh

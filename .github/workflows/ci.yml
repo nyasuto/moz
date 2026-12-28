@@ -130,7 +130,12 @@ jobs:
             go.sum
             go.mod
 
+      - name: 🔧 strace のインストール（fsync を失敗させるテストで使う）
+        run: sudo apt-get update && sudo apt-get install -y strace
+
       - name: 🧪 単体テストとサーバーの起動テスト
+        env:
+          MOZ_TEST_REQUIRE_STRACE: 1 # strace がなければ、飛ばさずに失敗させる
         run: go test -count=1 ./...
 
       - name: 🌐 REST APIテスト（起動したサーバーに curl で接続）
