@@ -2,22 +2,41 @@ package api
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nyasuto/moz/internal/kvstore"
 )
 
+// Config holds the server settings.
+type Config struct {
+	Addr       string // Address to listen on, as host:port
+	DataPath   string // Data file
+	SyncWrites bool   // Flush each write to disk before reporting success
+	Auth       AuthConfig
+}
+
 type Server struct {
 	store  *kvstore.KVStore
-	port   string
+	addr   string
 	router *gin.Engine
 	auth   *AuthManager
 }
 
-func NewServer(dataPath, port string) *Server {
-	store := kvstore.New()
-	auth := NewAuthManager()
+// NewServer opens the data file and prepares the routes. It fails if the
+// credentials are incomplete or the data file cannot be used.
+func NewServer(config Config) (*Server, error) {
+	auth, err := NewAuthManager(config.Auth)
+	if err != nil {
+		return nil, err
+	}
+	store, err := kvstore.Open(config.DataPath, kvstore.DefaultCompactionConfig(),
+		kvstore.StorageConfig{SyncWrites: config.SyncWrites})
+	if err != nil {
+		return nil, err
+	}
 
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
@@ -25,13 +44,13 @@ func NewServer(dataPath, port string) *Server {
 
 	s := &Server{
 		store:  store,
-		port:   port,
+		addr:   config.Addr,
 		router: router,
 		auth:   auth,
 	}
 
 	s.setupRoutes()
-	return s
+	return s, nil
 }
 
 func (s *Server) setupRoutes() {
@@ -57,9 +76,15 @@ func (s *Server) setupRoutes() {
 	}
 }
 
+// Start listens on the configured address and serves requests until it fails.
 func (s *Server) Start() error {
-	fmt.Printf("Starting moz-server on port %s\n", s.port)
-	return http.ListenAndServe(":"+s.port, s.router)
+	listener, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("moz-server listening on %s\n", listener.Addr())
+	server := &http.Server{Handler: s.router, ReadHeaderTimeout: 10 * time.Second}
+	return server.Serve(listener)
 }
 
 func (s *Server) healthCheck(c *gin.Context) {

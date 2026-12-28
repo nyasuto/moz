@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 )
 
 func TestLogin(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	// Test successful login
 	loginReq := LoginRequest{
@@ -60,8 +58,7 @@ func TestLogin(t *testing.T) {
 }
 
 func TestUnauthorizedAccess(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	// Test accessing protected endpoint without token
 	req, _ := http.NewRequest("GET", "/api/v1/stats", nil)
@@ -84,8 +81,7 @@ func TestUnauthorizedAccess(t *testing.T) {
 }
 
 func TestHealthCheckNoAuth(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	// Health check should not require authentication
 	req, _ := http.NewRequest("GET", "/api/v1/health", nil)
@@ -98,8 +94,7 @@ func TestHealthCheckNoAuth(t *testing.T) {
 }
 
 func TestInvalidCredentials(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	// Test invalid credentials
 	loginReq := LoginRequest{
@@ -114,5 +109,84 @@ func TestInvalidCredentials(t *testing.T) {
 
 	if resp.Code != http.StatusUnauthorized {
 		t.Errorf("Expected status 401 for invalid credentials, got %d", resp.Code)
+	}
+}
+
+func TestNewAuthManagerRejectsIncompleteCredentials(t *testing.T) {
+	tests := []struct {
+		name   string
+		config AuthConfig
+		valid  bool
+	}{
+		{"nothing", AuthConfig{}, false},
+		{"only a JWT secret", AuthConfig{JWTSecret: "s"}, false},
+		{"username only", AuthConfig{Username: "shop"}, false},
+		{"password only", AuthConfig{Password: "pw"}, false},
+		{"username only with API key", AuthConfig{Username: "shop", APIKey: "k"}, false},
+		{"username and password", AuthConfig{Username: "shop", Password: "pw"}, true},
+		{"API key", AuthConfig{APIKey: "k"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := NewAuthManager(tt.config); (err == nil) != tt.valid {
+				t.Errorf("error = %v, want valid = %v", err, tt.valid)
+			}
+		})
+	}
+}
+
+func TestAPIKey(t *testing.T) {
+	auth, err := NewAuthManager(AuthConfig{APIKey: "shop-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newTestServer(t)
+	server.auth = auth
+
+	for header, want := range map[string]int{
+		"ApiKey shop-key": http.StatusOK,
+		"ApiKey wrong":    http.StatusUnauthorized,
+		"ApiKey ":         http.StatusUnauthorized,
+	} {
+		req, _ := http.NewRequest("GET", "/api/v1/stats", nil)
+		req.Header.Set("Authorization", header)
+		resp := httptest.NewRecorder()
+		server.router.ServeHTTP(resp, req)
+		if resp.Code != want {
+			t.Errorf("%q: got status %d, want %d", header, resp.Code, want)
+		}
+	}
+	if auth.validPassword("", "") || auth.validPassword("admin", "password") {
+		t.Error("login works although only an API key is configured")
+	}
+}
+
+func TestJWTSecret(t *testing.T) {
+	tokenFrom := func(config AuthConfig) (string, *AuthManager) {
+		auth, err := NewAuthManager(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := auth.GenerateJWT("shop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token, auth
+	}
+
+	fixed := AuthConfig{APIKey: "k", JWTSecret: "secret"}
+	token, _ := tokenFrom(fixed)
+	if _, auth := tokenFrom(fixed); auth != nil {
+		if _, err := auth.ValidateJWT(token); err != nil {
+			t.Errorf("token is not valid after a restart with the same secret: %v", err)
+		}
+	}
+
+	random := AuthConfig{APIKey: "k"}
+	token, _ = tokenFrom(random)
+	if _, auth := tokenFrom(random); auth != nil {
+		if _, err := auth.ValidateJWT(token); err == nil {
+			t.Error("two starts without JWT_SECRET share a secret")
+		}
 	}
 }

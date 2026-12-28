@@ -6,10 +6,22 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 )
+
+var testAuth = AuthConfig{Username: "admin", Password: "password"}
+
+func newTestServer(t *testing.T) *Server {
+	t.Helper()
+	server, err := NewServer(Config{DataPath: filepath.Join(t.TempDir(), "test.log"), Auth: testAuth})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	return server
+}
 
 func getAuthToken(t *testing.T, server *Server) string {
 	loginReq := LoginRequest{
@@ -50,8 +62,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestHealthCheck(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	req, _ := http.NewRequest("GET", "/api/v1/health", nil)
 	resp := httptest.NewRecorder()
@@ -72,8 +83,7 @@ func TestHealthCheck(t *testing.T) {
 }
 
 func TestPutAndGet(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	// Get auth token first
 	token := getAuthToken(t, server)
@@ -112,8 +122,7 @@ func TestPutAndGet(t *testing.T) {
 }
 
 func TestGetNonExistentKey(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	token := getAuthToken(t, server)
 
@@ -137,8 +146,7 @@ func TestGetNonExistentKey(t *testing.T) {
 }
 
 func TestDelete(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	token := getAuthToken(t, server)
 
@@ -173,8 +181,7 @@ func TestDelete(t *testing.T) {
 }
 
 func TestList(t *testing.T) {
-	server := NewServer("test.bin", "8080")
-	defer os.Remove("test.bin")
+	server := newTestServer(t)
 
 	token := getAuthToken(t, server)
 

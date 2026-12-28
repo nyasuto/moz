@@ -1,10 +1,12 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nyasuto/moz/internal/kvstore"
 )
 
 func (s *Server) putKey(c *gin.Context) {
@@ -44,8 +46,12 @@ func (s *Server) getKey(c *gin.Context) {
 	}
 
 	value, err := s.store.Get(key)
-	if err != nil {
+	if errors.Is(err, kvstore.ErrKeyNotFound) {
 		s.errorResponse(c, http.StatusNotFound, "KEY_NOT_FOUND", err.Error())
+		return
+	}
+	if err != nil {
+		s.errorResponse(c, http.StatusInternalServerError, "GET_FAILED", err.Error())
 		return
 	}
 
@@ -64,8 +70,13 @@ func (s *Server) deleteKey(c *gin.Context) {
 		return
 	}
 
-	if err := s.store.Delete(key); err != nil {
+	err := s.store.Delete(key)
+	if errors.Is(err, kvstore.ErrKeyNotFound) {
 		s.errorResponse(c, http.StatusNotFound, "KEY_NOT_FOUND", err.Error())
+		return
+	}
+	if err != nil {
+		s.errorResponse(c, http.StatusInternalServerError, "DELETE_FAILED", err.Error())
 		return
 	}
 

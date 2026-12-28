@@ -3,17 +3,15 @@
 # REST API Server
 server:
 	@echo "🌐 REST APIサーバー起動中..."
-	@if [ ! -f bin/moz-server ]; then \
-		echo "📦 moz-serverをビルド中..."; \
-		go build -o bin/moz-server ./cmd/moz-server; \
-	fi
+	@echo "📦 moz-serverをビルド中..."
+	@go build -o bin/moz-server ./cmd/moz-server
 	@echo "🚀 サーバー起動: http://localhost:8080"
 	@echo "💡 使用例:"
 	@echo "  curl -X POST http://localhost:8080/api/v1/login \\"
 	@echo "    -H 'Content-Type: application/json' \\"
 	@echo "    -d '{\"username\":\"admin\",\"password\":\"password\"}'"
 	@echo ""
-	@echo "🔑 認証情報:"
+	@echo "🔑 認証情報（--demo のお試し用。本番では README の環境変数で設定）:"
 	@echo "  Username: admin"
 	@echo "  Password: password"
 	@echo ""
@@ -27,17 +25,17 @@ server:
 	@echo "  GET  /api/v1/stats           - 統計情報"
 	@echo ""
 	@echo "⚠️  Ctrl+C で停止"
-	@./bin/moz-server --port 8080
+	@./bin/moz-server --port 8080 --demo
 
 # REST API Integration Test  
 test-api:
 	@echo "🧪 REST API統合テスト実行中..."
-	@if [ ! -f bin/moz-server ]; then \
-		echo "📦 moz-serverをビルド中..."; \
-		go build -o bin/moz-server ./cmd/moz-server; \
-	fi
+	@echo "📦 moz-serverをビルド中..."
+	@go build -o bin/moz-server ./cmd/moz-server
 	@echo "🚀 テスト用サーバー起動中..."
-	@./bin/moz-server --port 8081 & \
+	@DATA_DIR=$$(mktemp -d); \
+	trap 'rm -rf "$$DATA_DIR"' EXIT; \
+	./bin/moz-server --port 8081 --demo --data "$$DATA_DIR/moz.log" & \
 	SERVER_PID=$$!; \
 	echo "⏳ サーバー起動待機中..."; \
 	sleep 3; \
@@ -56,12 +54,12 @@ test-api:
 # Comprehensive REST API Test (all endpoints)
 test-api-full:
 	@echo "🧪 包括的REST API統合テスト実行中..."
-	@if [ ! -f bin/moz-server ]; then \
-		echo "📦 moz-serverをビルド中..."; \
-		go build -o bin/moz-server ./cmd/moz-server; \
-	fi
+	@echo "📦 moz-serverをビルド中..."
+	@go build -o bin/moz-server ./cmd/moz-server
 	@echo "🚀 テスト用サーバー起動中..."
-	@./bin/moz-server --port 8082 & \
+	@DATA_DIR=$$(mktemp -d); \
+	trap 'rm -rf "$$DATA_DIR"' EXIT; \
+	./bin/moz-server --port 8082 --demo --data "$$DATA_DIR/moz.log" & \
 	SERVER_PID=$$!; \
 	echo "⏳ サーバー起動待機中..."; \
 	sleep 3; \

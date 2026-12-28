@@ -1,8 +1,8 @@
 package main
 
 import (
+	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"os"
 
@@ -10,23 +10,21 @@ import (
 )
 
 func main() {
-	var (
-		port     = flag.String("port", "8080", "Port to run the server on")
-		dataPath = flag.String("data", "moz.bin", "Path to the data file")
-		help     = flag.Bool("help", false, "Show help")
-	)
-	flag.Parse()
-
-	if *help {
-		fmt.Println("moz-server - REST API server for Moz KV store")
-		fmt.Println("\nUsage:")
-		fmt.Println("  moz-server [options]")
-		fmt.Println("\nOptions:")
-		flag.PrintDefaults()
-		os.Exit(0)
+	opts, err := parseOptions(os.Args[1:], os.Getenv, os.Stdout)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		log.Fatalf("Invalid configuration: %v", err)
+	}
+	if opts.demo {
+		log.Printf("WARNING: running with the public demo login. Do not store real data.")
 	}
 
-	server := api.NewServer(*dataPath, *port)
+	server, err := api.NewServer(opts.server)
+	if err != nil {
+		log.Fatalf("Failed to start server: %v", err)
+	}
 	if err := server.Start(); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
