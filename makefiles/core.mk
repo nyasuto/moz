@@ -19,7 +19,6 @@ dev: install
 # テスト実行 (統合)
 test: go-test
 	@echo "🧪 レガシーテスト実行中..."
-	@rm -f moz.log 2>/dev/null || true
 	@./legacy/test_performance.sh 100 2>/dev/null || true
 	@echo "🎯 全テスト完了"
 

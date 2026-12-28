@@ -1,6 +1,7 @@
 package kvstore
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -356,8 +357,12 @@ func (pks *PartitionedKVStore) Close() error {
 	close(pks.flushStop)
 	pks.flushWg.Wait()
 
-	// Final flush
-	return pks.FlushAll()
+	// The final flush can start compactions, so the stores close after it
+	err := pks.FlushAll()
+	for _, partition := range pks.partitions {
+		err = errors.Join(err, partition.store.Close())
+	}
+	return err
 }
 
 // Compact performs compaction on all partitions

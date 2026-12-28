@@ -348,6 +348,11 @@ func (as *AsyncKVStore) Close() error {
 		if err := as.ForceFlush(); err != nil {
 			fmt.Printf("Warning: flush during shutdown failed: %v\n", err)
 		}
+		// The flush can start a compaction if SetCompactionConfig turned
+		// auto-compaction on, so this must come after it
+		if err := as.KVStore.Close(); err != nil {
+			fmt.Printf("Warning: store close during shutdown failed: %v\n", err)
+		}
 
 		// Close WAL
 		if as.wal != nil {
