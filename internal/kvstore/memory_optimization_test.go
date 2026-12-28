@@ -26,6 +26,10 @@ func TestMemoryPoolIntegration(t *testing.T) {
 		}
 	}
 
+	if _, err := NewLogReaderWithPools(store.logFile, store.memoryOptimizer.GetPools()).ReadAllEntries(); err != nil {
+		t.Fatalf("Failed to read entries: %v", err)
+	}
+
 	// Check that pool statistics are being tracked
 	finalStats := store.GetMemoryStats()
 	if finalStats.PoolStats.LogEntryGets == 0 {

@@ -44,12 +44,62 @@ func NewLogReaderWithPools(filename string, pools *MemoryPools) *LogReader {
 	}
 }
 
+// logState is what the lines of a log file add up to. It also counts them, so
+// that a store can decide about compaction without reading the file again.
+type logState struct {
+	values    map[string]string
+	liveBytes int64 // Size of the log file if it were compacted now
+	lines     int   // Entries in the log file, including deletions
+	deletions int
+}
+
+func newLogState(capacity int) *logState {
+	return &logState{values: make(map[string]string, capacity)}
+}
+
+// apply adds the next entry of the log file. It must be called exactly once for
+// each entry.
+func (s *logState) apply(key, value string) {
+	if old, exists := s.values[key]; exists {
+		s.liveBytes -= entrySize(key, old)
+	}
+	s.lines++
+	if IsDeleted(value) {
+		s.deletions++
+		delete(s.values, key)
+		return
+	}
+	s.values[key] = value
+	s.liveBytes += entrySize(key, value)
+}
+
+// deletedRatio returns the share of the log file's entries that are deletions.
+func (s *logState) deletedRatio() float64 {
+	if s.lines == 0 {
+		return 0
+	}
+	return float64(s.deletions) / float64(s.lines)
+}
+
+// entrySize returns the length of the line that stores the entry.
+func entrySize(key, value string) int64 {
+	return int64(len(key) + len(value) + len("\t\n"))
+}
+
 // ReadAll reads all entries from the log file and returns the current state
 // This method handles both TAB-delimited format (legacy) and space-delimited format
 func (lr *LogReader) ReadAll() (map[string]string, error) {
+	state, err := lr.readState()
+	if err != nil {
+		return nil, err
+	}
+	return state.values, nil
+}
+
+func (lr *LogReader) readState() (*logState, error) {
 	file, err := os.Open(lr.filename)
 	if os.IsNotExist(err) {
-		return make(map[string]string), nil
+		return newLogState(0), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log file: %w", err)
@@ -136,9 +186,9 @@ func (lr *LogReader) ReadAllEntries() ([]LogEntry, error) {
 }
 
 // parseLogFile parses the log file and builds the current state
-func (lr *LogReader) parseLogFile(reader io.Reader) (map[string]string, error) {
+func (lr *LogReader) parseLogFile(reader io.Reader) (*logState, error) {
 	// Pre-allocate map with estimated capacity
-	data := make(map[string]string, 1000) // Start with reasonable default
+	state := newLogState(1000) // Start with reasonable default
 	scanner := bufio.NewScanner(reader)
 
 	// Use memory pool for scan buffer optimization
@@ -160,19 +210,14 @@ func (lr *LogReader) parseLogFile(reader io.Reader) (map[string]string, error) {
 			continue
 		}
 
-		// Handle deletion marker
-		if IsDeleted(entry.Value) {
-			delete(data, entry.Key)
-		} else {
-			data[entry.Key] = entry.Value
-		}
+		state.apply(entry.Key, entry.Value)
 	}
 
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("error reading log file: %w", err)
 	}
 
-	return data, nil
+	return state, nil
 }
 
 // parseLineToPooledEntry parses a single line into a pooled LogEntry
@@ -281,7 +326,7 @@ func ValidateEntry(key, value string) error {
 // validateSize checks the length of the entry's line. A line longer than the
 // read buffer would make the whole file unreadable.
 func validateSize(key, value string) error {
-	if size := len(key) + len(value) + len("\t\n"); size > MaxEntrySize {
+	if size := entrySize(key, value); size > MaxEntrySize {
 		return fmt.Errorf("%w: key and value are too large: %d bytes, limit %d", ErrInvalidEntry, size, MaxEntrySize)
 	}
 	return nil
