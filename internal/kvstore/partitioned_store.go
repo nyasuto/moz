@@ -193,7 +193,7 @@ func (pks *PartitionedKVStore) Get(key string) (string, error) {
 		if entry.Key == key {
 			if entry.Operation == "DELETE" {
 				partition.bufferMutex.Unlock()
-				return "", fmt.Errorf("key not found: %s", key)
+				return "", fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 			}
 			value := entry.Value
 			partition.bufferMutex.Unlock()

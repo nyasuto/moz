@@ -60,6 +60,7 @@ func (fc *FormatConverter) TextToBinary() error {
 	defer func() { _ = binaryF.Close() }()
 
 	scanner := bufio.NewScanner(textF)
+	scanner.Buffer(nil, maxEntrySize)
 	entryCount := 0
 
 	for scanner.Scan() {

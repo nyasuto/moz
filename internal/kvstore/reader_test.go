@@ -165,8 +165,10 @@ func TestLogReader_parseLine_TABFormat(t *testing.T) {
 		{"city\t__DELETED__", LogEntry{Key: "city", Value: "__DELETED__"}, false},
 		{"key\tvalue with spaces", LogEntry{Key: "key", Value: "value with spaces"}, false},
 		{"invalid_tab_format", LogEntry{}, true},
-		{"key\t", LogEntry{Key: "key", Value: ""}, false},
-		{"\tvalue", LogEntry{Key: "", Value: "value"}, false},
+		{"key\tvalue \r", LogEntry{Key: "key", Value: "value"}, false},
+		// White space around the line is dropped, and the tab with it
+		{"key\t", LogEntry{}, true},
+		{"\tvalue", LogEntry{}, true},
 	}
 
 	for _, test := range tests {

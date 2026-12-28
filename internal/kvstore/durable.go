@@ -1,7 +1,9 @@
 package kvstore
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -34,33 +36,100 @@ func fsyncDir(dir string) error {
 	return d.Close()
 }
 
+// ErrInUse is wrapped by Open when another store has the file open.
+var ErrInUse = errors.New("data file is in use by another process")
+
 // Open opens the text format store kept in the file at path, creating the file
-// if needed. Unlike NewWithConfig it ignores MOZ_DATA_DIR and the file names in
-// storageConfig, and it reports an unusable path or unreadable data right away
-// instead of on first use. The directory must already exist, so that a mistyped
-// path is not taken for a new, empty store.
-func Open(path string, compactionConfig CompactionConfig, storageConfig StorageConfig) (*KVStore, error) {
+// if needed. The caller must Close the store. Use it, and not NewWithConfig,
+// wherever a stored entry must not be lost. Unlike NewWithConfig it
+//   - ignores MOZ_DATA_DIR and the file names in storageConfig,
+//   - requires the directory to exist, so that a mistyped path is not taken for
+//     a new, empty store,
+//   - refuses a file that is not a text format store, without changing it,
+//   - sets aside an entry that was only partly written before a crash, which
+//     would swallow the next entry, and
+//   - keeps other processes from opening the same file with Open.
+//
+// The last point does not cover stores made by NewWithConfig, such as the CLI's,
+// or the shell version. While a store is open they must not write to its file:
+// the store does not see their entries, and drops them when it compacts.
+func Open(path string, compactionConfig CompactionConfig, storageConfig StorageConfig) (kv *KVStore, err error) {
 	if storageConfig.Format == "binary" {
 		return nil, fmt.Errorf("binary format is not supported: %s", path)
 	}
-	if err := prepareLogFile(path); err != nil {
+	path, err = resolveDataFile(path)
+	if err != nil {
 		return nil, err
 	}
 
-	kv, err := newStore(path, compactionConfig, storageConfig)
+	// Nothing may touch the data file before this: it may be in use
+	lock, err := lockDataFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = lock.Close()
+		}
+	}()
+
+	if err := prepareLogFile(path); err != nil {
+		return nil, err
+	}
+	kv, err = newStore(path, compactionConfig, storageConfig)
 	if err != nil {
 		return nil, err
 	}
 	if err := kv.loadMemoryMap(); err != nil {
 		return nil, fmt.Errorf("failed to load %s: %w", path, err)
 	}
+	kv.lock = lock
 	return kv, nil
 }
 
-// prepareLogFile checks that path can be used as a text log and removes an
-// entry that was only partly written when the machine or process stopped. Such
-// an entry was never reported as stored, and left in place it would swallow the
-// next entry appended after it.
+// resolveDataFile checks path without changing anything on disk and follows
+// symbolic links. Compaction renames a new file over the data file, which would
+// otherwise replace a link instead of the file it points to.
+func resolveDataFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		if _, err := os.Lstat(path); err == nil {
+			return "", fmt.Errorf("data file is a link to a missing file: %s", path)
+		}
+		if _, err := os.Stat(filepath.Dir(path)); err != nil {
+			return "", fmt.Errorf("failed to find data directory: %w", err)
+		}
+		return path, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to check data file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("data file is not a regular file: %s", path)
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+// lockDataFile locks the data file at path until the returned file is closed.
+// The lock is on a separate file, which stays behind, because compaction
+// replaces the data file.
+func lockDataFile(path string) (*os.File, error) {
+	file, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
+	if err != nil {
+		return nil, fmt.Errorf("failed to open lock file: %w", err)
+	}
+	if err := tryLock(file); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("failed to lock %s: %w", path, err)
+	}
+	return file, nil
+}
+
+// prepareLogFile creates the file at path if needed, checks that it is a text
+// log, and moves an entry that was only partly written when the machine or
+// process stopped to a separate file. Such an entry was never reported as
+// stored. It is kept all the same, because it can also be a complete entry that
+// someone added with an editor.
 func prepareLogFile(path string) (err error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 - path chosen by the operator
 	if err != nil {
@@ -72,31 +141,26 @@ func prepareLogFile(path string) (err error) {
 		}
 	}()
 
-	info, err := file.Stat()
+	end, incomplete, err := checkEntries(file)
 	if err != nil {
-		return fmt.Errorf("failed to check data file: %w", err)
+		return fmt.Errorf("%s was left unchanged: %w", path, err)
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("data file is not a regular file: %s", path)
-	}
-
-	magic := make([]byte, BinaryMagicSize)
-	if _, err := file.ReadAt(magic, 0); err != nil && err != io.EOF {
-		return fmt.Errorf("failed to read data file: %w", err)
-	}
-	if bytes.Equal(magic, BinaryMagicNumber[:]) {
-		return fmt.Errorf("data file is in binary format, convert it to text first: %s", path)
-	}
-
-	end, err := lastEntryEnd(file, info.Size())
-	if err != nil {
-		return fmt.Errorf("failed to read data file: %w", err)
-	}
-	if end == info.Size() {
+	if len(incomplete) == 0 {
 		return nil
 	}
+	if end == 0 {
+		return fmt.Errorf("%s was left unchanged: it has no complete entry, so it is probably not a moz text file; "+
+			"if it is, end the last line with a newline or remove the file", path)
+	}
 
-	log.Printf("Warning: removing an incomplete entry (%d bytes) from the end of %s", info.Size()-end, path)
+	aside := path + ".incomplete"
+	log.Printf("Warning: moving an incomplete entry (%d bytes) from the end of %s to %s", len(incomplete), path, aside)
+	if err := writeSynced(aside, os.O_APPEND, 0600, append(incomplete, '\n')); err != nil {
+		return fmt.Errorf("failed to set incomplete entry aside: %w", err)
+	}
+	if err := syncDir(filepath.Dir(aside)); err != nil {
+		return fmt.Errorf("failed to sync data directory: %w", err)
+	}
 	if err := file.Truncate(end); err != nil {
 		return fmt.Errorf("failed to remove incomplete entry: %w", err)
 	}
@@ -106,22 +170,31 @@ func prepareLogFile(path string) (err error) {
 	return nil
 }
 
-// lastEntryEnd returns the offset just after the last newline, or 0 if the file
-// has none.
-func lastEntryEnd(file io.ReaderAt, size int64) (int64, error) {
-	buf := make([]byte, 4096)
-	for end := size; end > 0; {
-		start := max(end-int64(len(buf)), 0)
-		chunk := buf[:end-start]
-		if _, err := file.ReadAt(chunk, start); err != nil && err != io.EOF {
-			return 0, err
+// checkEntries reads a text log and returns the offset after its last complete
+// line, and what follows it. It fails on a line that is not an entry. The reader
+// skips such lines, so the next compaction would delete them.
+func checkEntries(file io.Reader) (end int64, incomplete []byte, err error) {
+	reader := bufio.NewReaderSize(file, maxEntrySize)
+	for number := 1; ; number++ {
+		line, err := reader.ReadSlice('\n')
+		if number == 1 && bytes.HasPrefix(line, BinaryMagicNumber[:]) {
+			return 0, nil, errors.New("it is in binary format, convert it to text first")
 		}
-		if i := bytes.LastIndexByte(chunk, '\n'); i >= 0 {
-			return start + int64(i) + 1, nil
+		switch {
+		case err == io.EOF:
+			return end, line, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			return 0, nil, fmt.Errorf("line %d is longer than %d bytes", number, maxEntrySize)
+		case err != nil:
+			return 0, nil, fmt.Errorf("failed to read it: %w", err)
 		}
-		end = start
+		if len(bytes.TrimSpace(line)) > 0 {
+			if _, err := parseEntry(string(line)); err != nil {
+				return 0, nil, fmt.Errorf("line %d is not an entry", number)
+			}
+		}
+		end += int64(len(line))
 	}
-	return 0, nil
 }
 
 // appendEntry appends one entry to the log file and returns its offset. With
@@ -147,7 +220,7 @@ func (kv *KVStore) appendEntry(entry string) (int64, error) {
 	}
 	offset := info.Size()
 
-	if err := kv.writeEntry(file, entry, offset == 0); err != nil {
+	if err := kv.writeEntry(file, entry); err != nil {
 		if truncErr := file.Truncate(offset); truncErr != nil {
 			return 0, fmt.Errorf("%w (and failed to undo the write: %v)", err, truncErr)
 		}
@@ -156,7 +229,7 @@ func (kv *KVStore) appendEntry(entry string) (int64, error) {
 	return offset, nil
 }
 
-func (kv *KVStore) writeEntry(file *os.File, entry string, firstEntry bool) error {
+func (kv *KVStore) writeEntry(file *os.File, entry string) error {
 	if _, err := file.WriteString(entry); err != nil {
 		return fmt.Errorf("failed to write to log: %w", err)
 	}
@@ -166,12 +239,21 @@ func (kv *KVStore) writeEntry(file *os.File, entry string, firstEntry bool) erro
 	if err := syncFile(file); err != nil {
 		return fmt.Errorf("failed to sync log file: %w", err)
 	}
-	if firstEntry {
-		// The file itself may be new, so its directory entry must be durable too
-		if err := syncDir(filepath.Dir(kv.logFile)); err != nil {
-			return fmt.Errorf("failed to sync data directory: %w", err)
-		}
+	return kv.syncLogDir()
+}
+
+// syncLogDir makes the log file's directory entry durable, unless it already is.
+// Without that, a power cut can lose a new file, or bring back the file that
+// compaction replaced.
+// The caller must hold kv.mu.
+func (kv *KVStore) syncLogDir() error {
+	if kv.dirSynced {
+		return nil
 	}
+	if err := syncDir(filepath.Dir(kv.logFile)); err != nil {
+		return fmt.Errorf("failed to sync data directory: %w", err)
+	}
+	kv.dirSynced = true
 	return nil
 }
 
@@ -180,33 +262,43 @@ func (kv *KVStore) writeEntry(file *os.File, entry string, firstEntry bool) erro
 // write here would lose the whole store and not just the latest entries.
 // The caller must hold kv.mu.
 func (kv *KVStore) replaceLogFile(entries []byte) error {
+	perm := os.FileMode(0600)
+	if info, err := os.Stat(kv.logFile); err == nil {
+		perm = info.Mode().Perm()
+	}
+
 	tempFile := kv.logFile + ".tmp"
-	if err := writeSynced(tempFile, entries); err != nil {
+	if err := writeSynced(tempFile, os.O_TRUNC, perm, entries); err != nil {
 		_ = os.Remove(tempFile) // Best effort cleanup
 		return fmt.Errorf("failed to write temp file: %w", err)
 	}
+	kv.dirSynced = false
 	if err := os.Rename(tempFile, kv.logFile); err != nil {
 		_ = os.Remove(tempFile) // Best effort cleanup
 		return fmt.Errorf("failed to replace log file: %w", err)
 	}
-	if err := syncDir(filepath.Dir(kv.logFile)); err != nil {
-		return fmt.Errorf("failed to sync data directory: %w", err)
-	}
-	return nil
+	return kv.syncLogDir()
 }
 
-func writeSynced(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600) // #nosec G304 - derived from the data file path
+// writeSynced writes data to the file at path and flushes it to disk. The mode
+// is os.O_TRUNC to replace the contents or os.O_APPEND to add to them.
+func writeSynced(path string, mode int, perm os.FileMode, data []byte) (err error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|mode, perm) // #nosec G304 - derived from the data file path
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+
+	// The file may exist already, and new files are subject to the umask
+	if err := file.Chmod(perm); err != nil {
+		return err
+	}
 	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
 		return err
 	}
-	if err := syncFile(file); err != nil {
-		_ = file.Close()
-		return err
-	}
-	return file.Close()
+	return syncFile(file)
 }

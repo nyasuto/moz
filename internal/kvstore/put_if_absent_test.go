@@ -8,7 +8,7 @@ import (
 )
 
 func TestPutIfAbsent(t *testing.T) {
-	store := openTestStore(t, filepath.Join(t.TempDir(), "shop.log"), true)
+	store := openTestStore(t, filepath.Join(t.TempDir(), "store.log"), true)
 
 	steps := []struct {
 		name     string
@@ -19,8 +19,8 @@ func TestPutIfAbsent(t *testing.T) {
 	}{
 		{"new key", nil, "first", "", true},
 		{"existing key", nil, "second", "first", false},
-		{"overwritten key", func() error { return store.Put("order", "third") }, "fourth", "third", false},
-		{"deleted key", func() error { return store.Delete("order") }, "fifth", "", true},
+		{"overwritten key", func() error { return store.Put("key", "third") }, "fourth", "third", false},
+		{"deleted key", func() error { return store.Delete("key") }, "fifth", "", true},
 		{"after compaction", store.Compact, "sixth", "fifth", false},
 	}
 	for _, step := range steps {
@@ -29,7 +29,7 @@ func TestPutIfAbsent(t *testing.T) {
 				t.Fatalf("%s: %v", step.name, err)
 			}
 		}
-		existing, created, err := store.PutIfAbsent("order", step.value)
+		existing, created, err := store.PutIfAbsent("key", step.value)
 		if err != nil || existing != step.existing || created != step.created {
 			t.Errorf("%s: got %q, %v, %v; want %q, %v", step.name, existing, created, err, step.existing, step.created)
 		}
@@ -41,30 +41,30 @@ func TestPutIfAbsent(t *testing.T) {
 }
 
 func TestPutIfAbsentHasOneWinner(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shop.log")
+	path := filepath.Join(t.TempDir(), "store.log")
 	store, err := Open(path, CompactionConfig{Enabled: true, MaxFileSize: DefaultMaxFileSize, MaxOperations: 5, CompactionRatio: 0.5},
 		StorageConfig{SyncWrites: false})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	const orders, senders = 20, 8
-	winners := make([][]string, orders)
+	const keys, senders = 20, 8
+	winners := make([][]string, keys)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for order := range orders {
+	for key := range keys {
 		for sender := range senders {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				value := fmt.Sprintf("sender-%d", sender)
-				_, created, err := store.PutIfAbsent(fmt.Sprintf("order-%d", order), value)
+				_, created, err := store.PutIfAbsent(fmt.Sprintf("key-%d", key), value)
 				if err != nil {
 					t.Errorf("PutIfAbsent failed: %v", err)
 				}
 				if created {
 					mu.Lock()
-					winners[order] = append(winners[order], value)
+					winners[key] = append(winners[key], value)
 					mu.Unlock()
 				}
 			}()
@@ -76,13 +76,13 @@ func TestPutIfAbsentHasOneWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for order, won := range winners {
+	for key, won := range winners {
 		if len(won) != 1 {
-			t.Errorf("order-%d was created %d times", order, len(won))
+			t.Errorf("key-%d was created %d times", key, len(won))
 			continue
 		}
-		if got, err := store.Get(fmt.Sprintf("order-%d", order)); err != nil || got != won[0] {
-			t.Errorf("order-%d = %q, %v; want %q", order, got, err, won[0])
+		if got, err := store.Get(fmt.Sprintf("key-%d", key)); err != nil || got != won[0] {
+			t.Errorf("key-%d = %q, %v; want %q", key, got, err, won[0])
 		}
 	}
 }

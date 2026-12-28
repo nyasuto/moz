@@ -16,7 +16,24 @@ func openTestStore(t *testing.T, path string, syncWrites bool) *KVStore {
 	if err != nil {
 		t.Fatalf("Open(%s) failed: %v", path, err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// reopen closes the store and opens its file again, as after a restart.
+func reopen(t *testing.T, store *KVStore) *KVStore {
+	t.Helper()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return openTestStore(t, store.logFile, store.storageConfig.SyncWrites)
+}
+
+func writeFile(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // hookSync replaces the sync calls for one test.
@@ -38,13 +55,17 @@ func readFile(t *testing.T, path string) string {
 
 func TestOpenKeepsDataAtGivenPath(t *testing.T) {
 	t.Setenv("MOZ_DATA_DIR", t.TempDir()) // Must not redirect an explicit path
-	path := filepath.Join(t.TempDir(), "shop.bin")
+	path := filepath.Join(t.TempDir(), "store.bin")
 
-	if err := openTestStore(t, path, true).Put("order-1", "apple"); err != nil {
+	store := openTestStore(t, path, true)
+	if err := store.Put("key-1", "apple"); err != nil {
 		t.Fatal(err)
 	}
+	if got := readFile(t, path); got != "key-1\tapple\n" {
+		t.Errorf("file = %q", got)
+	}
 
-	got, err := openTestStore(t, path, true).Get("order-1")
+	got, err := reopen(t, store).Get("key-1")
 	if err != nil || got != "apple" {
 		t.Errorf("after reopening, Get = %q, %v; want apple", got, err)
 	}
@@ -52,64 +73,108 @@ func TestOpenKeepsDataAtGivenPath(t *testing.T) {
 
 func TestOpenRejectsUnusablePath(t *testing.T) {
 	dir := t.TempDir()
-	binaryFile := filepath.Join(dir, "converted.bin")
-	if err := os.WriteFile(binaryFile, append(BinaryMagicNumber[:], 1, 2, 3), 0600); err != nil {
+	dangling := filepath.Join(dir, "dangling.log")
+	if err := os.Symlink(filepath.Join(dir, "unmounted", "store.log"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	tooLong := filepath.Join(dir, "toolong.log")
-	if err := os.WriteFile(tooLong, []byte("k\t"+strings.Repeat("x", 1<<20)+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct{ name, path string }{
-		{"missing directory", filepath.Join(dir, "missing", "shop.log")},
-		{"path is a directory", dir},
-		{"binary format file", binaryFile},
-		{"unreadable contents", tooLong},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if _, err := Open(tt.path, noCompaction, StorageConfig{}); err == nil {
-				t.Error("Open succeeded, want an error")
-			}
-		})
-	}
-	if got := readFile(t, binaryFile); got != "MOZB\x01\x02\x03" {
-		t.Errorf("rejected file was modified: %q", got)
+	for name, path := range map[string]string{
+		"missing directory":   filepath.Join(dir, "missing", "store.log"),
+		"path is a directory": dir,
+		"dangling link":       dangling,
+	} {
+		if _, err := Open(path, noCompaction, StorageConfig{}); err == nil {
+			t.Errorf("%s: Open succeeded, want an error", name)
+		}
 	}
 }
 
-func TestOpenRemovesIncompleteEntry(t *testing.T) {
-	tests := []struct{ name, contents, want string }{
-		{"empty", "", ""},
-		{"complete", "a\t1\nb\t2\n", "a\t1\nb\t2\n"},
-		{"torn last entry", "a\t1\nb\t{\"item\":", "a\t1\n"},
-		{"only a torn entry", "a\t1", ""},
-		{"torn entry longer than one read", "a\t1\nb\t" + strings.Repeat("x", 10000), "a\t1\n"},
-		{"newline on a read boundary", "a\t1\n" + strings.Repeat("x", 4096), "a\t1\n"},
+// A mistyped path must not cost the operator the file that it points to.
+func TestOpenLeavesOtherFilesAlone(t *testing.T) {
+	tests := []struct{ name, contents string }{
+		{"binary format", string(BinaryMagicNumber[:]) + "\x01\x02\x03"},
+		{"one line without a newline", `{"name": "package"}`},
+		{"one entry without a newline", "a\t1"},
+		{"indented JSON", "{\n\t\"name\": \"package\"\n}\n"},
+		{"text after valid entries", "a\t1\nnot an entry\nb\t2\ntorn"},
+		{"line too long to read", "a\t1\nk\t" + strings.Repeat("x", 1<<20) + "\n"},
+		{"unfinished line too long to be an entry", "a\t1\nk\t" + strings.Repeat("x", 1<<20)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "shop.log")
-			if err := os.WriteFile(path, []byte(tt.contents), 0600); err != nil {
-				t.Fatal(err)
+			path := filepath.Join(t.TempDir(), "file")
+			writeFile(t, path, tt.contents)
+			if _, err := Open(path, noCompaction, StorageConfig{}); err == nil {
+				t.Error("Open succeeded, want an error")
 			}
+			if got := readFile(t, path); got != tt.contents {
+				t.Errorf("file was changed from %d to %d bytes", len(tt.contents), len(got))
+			}
+		})
+	}
+}
+
+func TestOpenSetsIncompleteEntryAside(t *testing.T) {
+	complete := "a\t1\nPUT b 2\n\n"
+	tests := []struct{ name, contents, want, aside string }{
+		{"empty", "", "", ""},
+		{"complete", complete, complete, ""},
+		{"torn last entry", complete + "c\t{\"field\":", complete, "c\t{\"field\":\n"},
+		{"torn key", complete + "c", complete, "c\n"},
+		{"torn long entry", complete + strings.Repeat("x", 10000), complete, strings.Repeat("x", 10000) + "\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.log")
+			writeFile(t, path, tt.contents)
 			store := openTestStore(t, path, true)
 			if got := readFile(t, path); got != tt.want {
 				t.Fatalf("file = %q, want %q", got, tt.want)
 			}
-			if err := store.Put("next", "order"); err != nil {
+			aside, err := os.ReadFile(path + ".incomplete")
+			if string(aside) != tt.aside || (tt.aside == "") != os.IsNotExist(err) {
+				t.Errorf("set aside %q, %v; want %q", aside, err, tt.aside)
+			}
+
+			if err := store.Put("next", "value"); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := openTestStore(t, path, true).Get("next"); err != nil || got != "order" {
+			if got, err := reopen(t, store).Get("next"); err != nil || got != "value" {
 				t.Errorf("entry written after repair: Get = %q, %v", got, err)
 			}
 		})
 	}
 }
 
+func TestOpenRefusesFileInUse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.log")
+	link := filepath.Join(dir, "link.log")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	store := openTestStore(t, path, true)
+	if err := store.Put("a", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Compact(); err != nil { // Replaces the file, but not the lock
+		t.Fatal(err)
+	}
+	inProgress := "a\t1\nb\t2 and mor"
+	writeFile(t, path, inProgress)
+
+	for _, name := range []string{path, link} {
+		if _, err := Open(name, noCompaction, StorageConfig{}); !errors.Is(err, ErrInUse) {
+			t.Errorf("Open(%s) error = %v, want ErrInUse", name, err)
+		}
+	}
+	if got := readFile(t, path); got != inProgress {
+		t.Errorf("file in use was changed to %q", got)
+	}
+	reopen(t, store)
+}
+
 func TestSyncWritesFlushesBeforeReturning(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shop.log")
+	path := filepath.Join(t.TempDir(), "store.log")
 	var synced []string // File contents at each sync
 	var dirs []string
 	hookSync(t,
@@ -142,7 +207,7 @@ func TestWithoutSyncWritesNothingIsFlushed(t *testing.T) {
 		func(*os.File) error { syncs++; return nil },
 		func(string) error { syncs++; return nil })
 
-	store := openTestStore(t, filepath.Join(t.TempDir(), "shop.log"), false)
+	store := openTestStore(t, filepath.Join(t.TempDir(), "store.log"), false)
 	if err := store.Put("a", "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +217,7 @@ func TestWithoutSyncWritesNothingIsFlushed(t *testing.T) {
 }
 
 func TestFailedSyncIsReportedAndUndone(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shop.log")
+	path := filepath.Join(t.TempDir(), "store.log")
 	store := openTestStore(t, path, true)
 	if err := store.Put("a", "1"); err != nil {
 		t.Fatal(err)
@@ -179,7 +244,7 @@ func TestFailedSyncIsReportedAndUndone(t *testing.T) {
 }
 
 func TestCompactSyncsBeforeAndAfterRename(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shop.log")
+	path := filepath.Join(t.TempDir(), "store.log")
 	store := openTestStore(t, path, false) // Compaction must sync in every mode
 	for _, value := range []string{"1", "2", "3"} {
 		if err := store.Put("a", value); err != nil {
@@ -202,17 +267,64 @@ func TestCompactSyncsBeforeAndAfterRename(t *testing.T) {
 	if strings.Join(steps, "|") != strings.Join(want, "|") {
 		t.Errorf("steps = %q, want %q", steps, want)
 	}
-	info, err := os.Stat(path)
+}
+
+func TestCompactKeepsLinkAndMode(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "store.log")
+	writeFile(t, target, "a\t1\na\t2\n")
+	if err := os.Chmod(target, 0640); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link.log")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := openTestStore(t, link, true).Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, target); got != "a\t2\n" {
+		t.Errorf("linked file = %q, want it compacted", got)
+	}
+	info, err := os.Stat(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0600 {
-		t.Errorf("mode after compaction = %o, want 600", perm)
+	if perm := info.Mode().Perm(); perm != 0640 {
+		t.Errorf("mode after compaction = %o, want 640", perm)
+	}
+}
+
+// Until the directory is synced, a power cut can bring the old file back, and
+// with it lose every entry written to the new one.
+func TestDirectorySyncIsRetriedAfterCompaction(t *testing.T) {
+	store := openTestStore(t, filepath.Join(t.TempDir(), "store.log"), true)
+	if err := store.Put("a", "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	diskError := errors.New("disk error")
+	dirError := diskError
+	dirSyncs := 0
+	hookSync(t, syncFile, func(string) error { dirSyncs++; return dirError })
+	if err := store.Compact(); !errors.Is(err, diskError) {
+		t.Fatalf("Compact error = %v, want %v", err, diskError)
+	}
+	if err := store.Put("b", "2"); !errors.Is(err, diskError) {
+		t.Errorf("Put error = %v, want %v while the directory cannot be synced", err, diskError)
+	}
+	dirError = nil
+	if err := store.Put("c", "3"); err != nil {
+		t.Fatal(err)
+	}
+	dirSyncs = 0
+	if err := store.Put("d", "4"); err != nil || dirSyncs != 0 {
+		t.Errorf("Put = %v with %d directory syncs, want none once it is synced", err, dirSyncs)
 	}
 }
 
 func TestFailedCompactionKeepsData(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shop.log")
+	path := filepath.Join(t.TempDir(), "store.log")
 	store := openTestStore(t, path, true)
 	if err := store.Put("a", "1"); err != nil {
 		t.Fatal(err)

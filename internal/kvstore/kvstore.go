@@ -42,12 +42,17 @@ type StorageConfig struct {
 	BinaryFile string // Binary format log file
 	IndexType  string // "hash", "btree", or "none"
 	IndexFile  string // Index persistence file
-	SyncWrites bool   // Flush each write to disk before reporting success
+
+	// SyncWrites flushes each write to disk before reporting success. Entries
+	// are only safe across a crash if the store is also opened with Open.
+	SyncWrites bool
 }
 
 type KVStore struct {
 	dataDir   string
 	logFile   string
+	lock      *os.File // Held while a store made by Open is in use
+	dirSynced bool     // The log file's directory entry is on disk; guarded by mu
 	mu        sync.RWMutex
 	memoryMap map[string]string
 	isLoaded  bool
@@ -91,6 +96,8 @@ func New() *KVStore {
 	})
 }
 
+// NewWithConfig returns a store in MOZ_DATA_DIR or the current directory. It
+// neither checks nor locks the file. Use Open where entries must not be lost.
 func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfig) *KVStore {
 	dataDir := DefaultDataDir
 	if envDir := os.Getenv("MOZ_DATA_DIR"); envDir != "" {
@@ -154,11 +161,14 @@ func newStore(logFile string, compactionConfig CompactionConfig, storageConfig S
 	}, nil
 }
 
-// Close waits for a running auto-compaction to finish. The store must not be
-// written to during or after the call.
+// Close waits for a running auto-compaction to finish and lets other processes
+// open the file. The store must not be written to during or after the call.
 func (kv *KVStore) Close() error {
 	kv.background.Wait()
-	return nil
+	if kv.lock == nil {
+		return nil
+	}
+	return kv.lock.Close()
 }
 
 func (kv *KVStore) Put(key, value string) error {
@@ -174,7 +184,7 @@ func (kv *KVStore) Put(key, value string) error {
 
 // PutIfAbsent stores value only if key does not exist yet, as one atomic step.
 // If the key exists, it is left alone and its value is returned with created
-// set to false.
+// set to false. It only sees writes made through this store; see Open.
 func (kv *KVStore) PutIfAbsent(key, value string) (existing string, created bool, err error) {
 	if err := ValidateEntry(key, value); err != nil {
 		return "", false, err
@@ -280,13 +290,13 @@ func (kv *KVStore) Delete(key string) error {
 	}
 
 	// Use TAB-delimited format with __DELETED__ marker for legacy compatibility
-	logEntry := fmt.Sprintf("%s\t__DELETED__\n", key)
+	logEntry := fmt.Sprintf("%s\t%s\n", key, deletionMarker)
 	if _, err := kv.appendEntry(logEntry); err != nil {
 		return err
 	}
 
 	// Update memory map after successful write
-	if err := kv.updateMemoryMap(key, "__DELETED__"); err != nil {
+	if err := kv.updateMemoryMap(key, deletionMarker); err != nil {
 		return fmt.Errorf("failed to update memory map: %w", err)
 	}
 
@@ -407,7 +417,7 @@ func (kv *KVStore) updateMemoryMap(key, value string) error {
 	kv.mapMu.Lock()
 	defer kv.mapMu.Unlock()
 
-	if value == "__DELETED__" {
+	if IsDeleted(value) {
 		delete(kv.memoryMap, key)
 	} else {
 		kv.memoryMap[key] = value
@@ -523,7 +533,7 @@ func (kv *KVStore) calculateDeletedRatio() (float64, error) {
 
 	deletedCount := 0
 	for _, entry := range entries {
-		if entry.Value == "__DELETED__" {
+		if IsDeleted(entry.Value) {
 			deletedCount++
 		}
 	}
