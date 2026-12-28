@@ -342,3 +342,35 @@ func TestWAL_ChecksumValidation(t *testing.T) {
 
 	wal.Close()
 }
+
+// Appended entries reach the worker through a channel, so it must empty that
+// channel before it reports a flush or stops.
+func TestWAL_FlushAndCloseIncludeAllAppendedEntries(t *testing.T) {
+	const entries = 20
+	for name, finish := range map[string]func(*WAL) error{"Flush": (*WAL).Flush, "Close": (*WAL).Close} {
+		t.Run(name, func(t *testing.T) {
+			for range 20 { // The outcome used to depend on scheduling
+				wal, err := NewWAL(WALConfig{DataDir: t.TempDir(), BufferSize: 100, FlushTimeout: time.Minute, MaxFileSize: 1024})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for range entries {
+					if _, err := wal.Append(OpTypePut, []byte("key"), []byte("value")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := finish(wal); err != nil {
+					t.Fatal(err)
+				}
+				if got := wal.GetStats().TotalEntries; got != entries {
+					t.Fatalf("%d of %d entries were written", got, entries)
+				}
+				if name == "Flush" {
+					if err := wal.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
