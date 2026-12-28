@@ -155,11 +155,6 @@ jobs:
           echo "./legacy/analyze_performance.sh" >> release_notes.md
           echo "\`\`\`" >> release_notes.md
           echo "" >> release_notes.md
-          echo "### 📋 次のフェーズ" >> release_notes.md
-          echo "" >> release_notes.md
-          echo "- 🚧 **Phase 2**: Go言語によるログ構造型KVストア実装予定" >> release_notes.md
-          echo "- 🚧 **Phase 3**: インデックス対応・高度機能" >> release_notes.md
-          echo "" >> release_notes.md
           echo "詳細は [README.md](README.md) と [CLAUDE.md](CLAUDE.md) を参照してください。" >> release_notes.md
           
           # GitHubのstep outputに設定

@@ -1,156 +1,46 @@
-# Moz KVStore Development Guide
+# Moz
 
-開発標準とワークフローガイド（Claude Code用）
+ファイルに追記して保存するキーバリューストア。シェル版から始めて Go 版に育てている学習プロジェクト。
+使い方は `README.md`、未着手の作業は GitHub Issues にある。
 
-## 🔨 基本原則
-
-### Rule Evolution Process
-
-新しいルールの追加手順:
-1. "これを標準のルールにしますか？" と確認
-2. YESの場合、CLAUDE.mdに追加
-3. 以後の開発で標準適用
-
-## 🛠️ Development Workflow
-
-### Essential Commands (Makefile)
+## コマンド
 
 ```bash
-make help          # コマンド一覧
-make quality       # 全品質チェック (lint + format + type-check)  
-make pr-ready      # PR準備（品質チェック完全版）
-make test          # テスト実行
-make dev           # 開発セットアップ
+make go-build        # bin/moz と bin/moz-server をビルド
+go test ./...        # 単体テストと、moz-server を起動するテスト
+make quality         # lint と構文チェック
+make test-api-full   # 起動したサーバーに curl で接続するテスト
+make pr-ready        # quality とテストをまとめて実行
 ```
 
-### Git Workflow
+PR の前に `make pr-ready` を通す。REST API を触ったら `make test-api-full` も実行する。
 
-1. **ブランチ作成**: `feat/issue-X-feature-name`
-2. **変更実装**
-3. **品質チェック**: `make quality`
-4. **コミット**: conventional commit format
-5. **PR作成**: 全変更でPR必須
-6. **CI通過後**: 手動マージ（自動マージ禁止）
-
-### Commit Format
+## 構成
 
 ```
-<type>: <description>
-
-🤖 Generated with [Claude Code](https://claude.ai/code)
-Co-Authored-By: Claude <noreply@anthropic.com>
+cmd/moz ─────────┬─ internal/kvstore ── internal/index
+                 └─ internal/{daemon,batch,pool,query}
+cmd/moz-server ─── internal/api ── internal/kvstore
 ```
 
-## 📋 GitHub Issues
+- `legacy/` はシェル版。Go 版と同じ `moz.log` を読み書きできる状態を保つ（`scripts/compatibility_test.sh`）。
+- `internal/lsm` と `AsyncKVStore` は、まだ CLI とサーバーから使われていない。
+- `moz-server` の設定は `cmd/moz-server/config.go` にまとめる。オプションを変えたら README の表も直す。
 
-### 🔴 重要: 日本語必須
+## 守ること
 
-**全てのGitHub issueは日本語で記述**
+- 成功を返した書き込みを失わない。書き込みの経路を変えるときは、`SyncWrites` のときに同期してから成功を返すことを確かめる（`internal/kvstore/durable.go`）。
+- 読み戻せないキーと値は、保存前にエラーで断る（`ValidateEntry`）。行の読み方は `parseEntry` だけに書く。厳しくすると、既存のデータファイルを開けなくなることがある。
+- 失ってはいけないデータは `kvstore.Open` で開く。`NewWithConfig` は排他も書きかけの行の復旧もしない。
+- ログイン情報や鍵をソースに書かない。例外は `-demo` のときだけ使う公開の組み合わせ。
+- `moz-server` の既定の待ち受けは `127.0.0.1` のままにする。
 
-### Required Labels
+## 進め方
 
-- **Priority**: `priority: critical/high/medium/low`
-- **Type**: `type: feature/bug/enhancement/docs/test/refactor/ci/security`
+- ブランチは `feat/…`、`fix/…`、`ci/…`、`docs/…`、`deps/…` のように、内容が分かる英語の名前にする。CI が検査する。
+- コミットは Conventional Commits（`feat(api): …`）。PR のタイトルは日本語で書き、同じ接頭辞を付ける。
+- すべて PR を通し、CI が通ってから人がマージする。例外は、Dependabot のパッチ更新などの自動マージだけ。
+- Issue は日本語で書き、`priority:` と `type:` のラベルを付ける。
+- 新しいルールは、確認を取ってからこのファイルに足す。
 
-### Issue Template
-
-```markdown
-## 🎯 [種類]: [説明]
-
-### 優先度: [緊急/高/中/低]
-
-### 問題の説明
-[具体的内容]
-
-### 推奨解決策  
-[実装方法]
-
-### 受け入れ基準
-- [ ] [条件1]
-- [ ] [条件2]
-```
-
-## 🏗️ Moz Architecture
-
-### Async I/O & WAL Performance
-
-#### 主要実装
-- ⚡ **99.8%** 書き込み応答時間短縮
-- 🚀 **5-10倍** 同時書き込み性能向上
-- 🛡️ Write-Ahead Logging による耐障害性
-- 🔄 非ブロッキング書き込みパイプライン
-
-#### Core Usage
-
-```go
-// Async Store作成
-config := kvstore.DefaultAsyncConfig()
-store, err := kvstore.NewAsyncKVStore(config)
-defer store.Close()
-
-// 非同期操作
-result := store.AsyncPut("key", "value")
-lsn := result.Wait() // オプション: 永続化待機
-```
-
-### Partition Management
-
-#### Directory Structure
-```
-data/partitions/
-├── partition_0/
-├── partition_1/
-├── partition_2/
-└── partition_3/
-```
-
-#### Configuration
-```bash
-# 環境変数設定（推奨）
-export MOZ_PARTITION_DIR="/path/to/partitions"
-moz --partitions=4 put key value
-```
-
-## 🔧 GitHub & Tools Integration
-
-### MCP Tools for GitHub
-
-**GitHub操作は常にMCPツール使用**
-
-```bash
-# GitHub CLI経由
-gh pr view 123
-gh issue create
-gh pr create
-
-# WebFetch経由
-# URL: https://github.com/owner/repo/pull/123
-# Prompt: "Extract PR details including status and reviews"
-```
-
-### Wiki Management
-
-```bash
-# Wiki更新手順
-git clone https://github.com/owner/repo.wiki.git /tmp/repo-wiki
-# ファイル編集: Page-Title.md
-git -C /tmp/repo-wiki add Page-Title.md
-git -C /tmp/repo-wiki commit -m "feat: 新しいページ追加"
-git -C /tmp/repo-wiki push origin master
-```
-
-## 🛡️ Security & Quality
-
-### Code Quality Standards
-
-- **自動化**: Makefileターゲット経由
-- **一貫性**: 全環境で同一チェック
-- **強制**: pre-commit hooks + CI/CD
-- **高速**: 頻繁利用を促進
-
-### Security Practices
-
-- 秘密情報のコミット禁止
-- 環境変数での設定管理
-- 依存関係の定期更新
-- セキュリティスキャンの実行
+Go と依存のバージョンは `go.mod`、CI の内容は `.github/workflows/` を正とし、この文書には書き写さない。

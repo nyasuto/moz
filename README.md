@@ -89,7 +89,7 @@ moz/
 │   │   ├── binary_format.go # 高速バイナリフォーマット
 │   │   ├── format_converter.go # テキスト↔バイナリ変換
 │   │   ├── reader.go        # ログファイル読み込み
-│   │   └── *_test.go       # 包括的テストスイート（97項目）
+│   │   └── *_test.go       # テスト
 │   │
 │   ├── lsm/                 # 🎯 LSM-Tree エンジン（NEW！）
 │   │   ├── lsm_tree.go      # LSM-Tree本体・7階層アーキテクチャ
@@ -186,16 +186,6 @@ make go-build
 ./bin/moz batch put user1 alice put user2 bob get user1  # バッチ処理（30倍高速）
 ./bin/moz pool start 8                       # プロセスプール開始（8ワーカー）
 ./bin/moz pool test 4 100                    # プール性能テスト（4ワーカー、100ジョブ）
-
-# 🎯 LSM-Tree エンジン（超高性能！）
-./bin/moz --engine=lsm put user alice        # LSM-Tree書き込み（45倍高速）
-./bin/moz --engine=lsm get user              # Bloom Filter検索（4,242倍高速）
-./bin/moz lsm-stats                          # LSM統計情報・階層状況確認
-./bin/moz lsm-compact                        # 手動コンパクション実行
-./bin/moz migrate-to-lsm                     # レガシー→LSM移行開始
-./bin/moz complete-migration                 # 移行完了・LSM完全移行
-./bin/moz lsm-levels                         # 階層情報表示（L0-L6）
-./bin/moz bloom-stats                        # Bloom Filter効率情報
 
 # Makefileコマンド
 make go-run ARGS="--index=btree put city Tokyo"
@@ -336,6 +326,9 @@ Global Flags:
 ## **🔧 主要機能詳細**
 
 ### **🎯 LSM-Tree エンジン（NEW！）**
+
+`internal/lsm` にあるGoのパッケージです。`moz` と `moz-server` からはまだ使えません。階層をまとめるコンパクションの中身も未実装です。
+
 - **LSM-Tree アーキテクチャ**: 書き込み最適化・産業級分散データベース基盤
 - **7階層ストレージ**: L0-L6の効率的データ管理・10倍サイズ成長
 - **SSTable**: バイナリ永続化・CRC32チェックサム・分離インデックス
@@ -373,7 +366,6 @@ Global Flags:
 - **RESTful設計**: HTTP/JSON標準プロトコル対応
 - **JWT認証**: セキュアなトークンベース認証システム
 - **APIキー認証**: 簡易認証方式対応
-- **CORS対応**: クロスオリジンリクエスト対応
 - **エラーハンドリング**: 構造化されたエラーレスポンス
 - **メタデータ**: 実行時間・タイムスタンプ付きレスポンス
 
@@ -416,7 +408,7 @@ LSM-Treeモード: 産業級性能    (0.005ms write, 0.0001ms read) ← NEW!
 
 ### **エンタープライズ対応**
 - **型安全性**: Go言語によるコンパイル時エラー検出
-- **包括的テスト**: 97項目のテストカバレッジ
+- **包括的テスト**: 単体テストと、サーバーを起動するテストをCIで実行
 - **品質保証**: 自動化されたCI/CD・セキュリティスキャン
 - **監視機能**: 構造化ログ・メトリクス出力
 - **ユーザビリティ**: 包括的ヘルプシステム・直感的CLI操作
