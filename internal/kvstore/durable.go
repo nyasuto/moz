@@ -131,25 +131,19 @@ func lockDataFile(path string) (*os.File, error) {
 }
 
 // openLockFile opens the lock file of the data file at path. Whoever can write to
-// the data file must be able to lock it, whichever user creates the lock file.
+// the data file must be able to lock it, so its access follows the data file's.
 func openLockFile(path string) (*os.File, error) {
-	lockPath := path + ".lock"
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
-	if os.IsExist(err) {
-		return os.OpenFile(lockPath, os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
-	}
+	file, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
 	if err != nil {
 		return nil, err
 	}
-	if err := copyAccess(file, path); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
+	_ = copyAccess(file, path) // Fails if the lock file belongs to another user
 	return file, nil
 }
 
 // copyAccess gives file the permissions of the file at path, if that exists, and
-// its owner, if this process may do that.
+// its owner and group as far as this process may do that. It never lets a group
+// in that has no access to the file at path.
 func copyAccess(file *os.File, path string) error {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
@@ -158,8 +152,11 @@ func copyAccess(file *os.File, path string) error {
 	if err != nil {
 		return err
 	}
-	copyOwner(file, info)
-	return file.Chmod(info.Mode().Perm()) // Unlike the mode of OpenFile, not subject to the umask
+	perm := info.Mode().Perm()
+	if !copyOwner(file, info) {
+		perm &^= 0070
+	}
+	return file.Chmod(perm) // Unlike the mode of OpenFile, not subject to the umask
 }
 
 // prepareLogFile creates the file at path if needed, checks that it is a text

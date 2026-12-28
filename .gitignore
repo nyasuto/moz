@@ -1,6 +1,8 @@
 # Moz KVストア データファイル
 moz.log
 moz.log.*
+moz.bin
+moz.bin.*
 
 # データディレクトリ（ランタイムデータ）
 data/

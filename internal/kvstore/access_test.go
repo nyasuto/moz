@@ -10,22 +10,32 @@ import (
 	"testing"
 )
 
-// Another user who may write to the data file must stay able to, whoever creates
-// the lock file or compacts.
+// Others who may write to the data file must stay able to, whoever compacts or
+// creates the lock file.
 func TestLockAndCompactionKeepAccess(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+	if uid == 0 { // Only root can make files for others
+		uid, gid = 12345, 12346
+	} else if groups, err := os.Getgroups(); err == nil {
+		for _, group := range groups { // A shared group, if this user has one
+			if group != gid {
+				gid = group
+				break
+			}
+		}
+	}
+
 	path := filepath.Join(t.TempDir(), "store.log")
-	if err := os.WriteFile(path, []byte("a\t1\na\t2\n"), 0600); err != nil {
+	for name, content := range map[string]string{path: "a\t1\na\t2\n", path + ".lock": ""} {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil { // The lock is from an earlier version
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chown(path, uid, gid); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(path, 0660); err != nil {
 		t.Fatal(err)
-	}
-	owner := os.Getuid()
-	if owner == 0 { // Only root can make files for others
-		owner = 12345
-		if err := os.Chown(path, owner, owner); err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	store := openTestStore(t, path, false)
@@ -37,11 +47,12 @@ func TestLockAndCompactionKeepAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if perm := info.Mode().Perm(); perm != 0660 {
-			t.Errorf("%s has mode %o, want 660", name, perm)
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatal("no owner information")
 		}
-		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != owner {
-			t.Errorf("%s has owner %v, want %d", name, stat.Uid, owner)
+		if perm := info.Mode().Perm(); perm != 0660 || int(stat.Uid) != uid || int(stat.Gid) != gid {
+			t.Errorf("%s is %d:%d %o, want %d:%d 660", name, stat.Uid, stat.Gid, perm, uid, gid)
 		}
 	}
 }

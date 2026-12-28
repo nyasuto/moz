@@ -4,8 +4,10 @@ package kvstore
 
 import "os"
 
-// copyOwner does nothing here: the owner is not a user and group number.
-func copyOwner(*os.File, os.FileInfo) {}
+// copyOwner does nothing here: files have no owner and group numbers.
+func copyOwner(*os.File, os.FileInfo) bool {
+	return true
+}
 
 // tryLock does nothing here: this system has no flock, so the operator must
 // make sure that only one process opens the file.
