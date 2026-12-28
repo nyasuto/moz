@@ -17,10 +17,16 @@ const (
 	DefaultDataDir = "." // Current directory for shell compatibility
 	LogFileName    = "moz.log"
 
-	// Auto-compaction thresholds
+	// Auto-compaction thresholds; see CompactionConfig
 	DefaultMaxFileSize     = 1024 * 1024 // 1MB
-	DefaultMaxOperations   = 1000        // Max operations before compaction
-	DefaultCompactionRatio = 0.5         // Compact when deleted entries > 50%
+	DefaultMaxOperations   = 1000
+	DefaultCompactionRatio = 0.5 // Compact when deleted entries > 50%
+
+	// Compaction rewrites the whole store, so MaxFileSize and MaxOperations only
+	// trigger it when the file is this many times larger than it would become.
+	// That keeps the average cost of a write independent of the store's size, and
+	// a store whose live entries exceed MaxFileSize from compacting on every write.
+	minShrinkFactor = 2
 )
 
 // ErrKeyNotFound is wrapped by Get and Delete when the key does not exist, so
@@ -30,9 +36,9 @@ var ErrKeyNotFound = errors.New("key not found")
 // CompactionConfig holds auto-compaction settings
 type CompactionConfig struct {
 	Enabled         bool    // Enable auto-compaction
-	MaxFileSize     int64   // Max file size before compaction (bytes)
-	MaxOperations   int     // Max operations before compaction
-	CompactionRatio float64 // Compact when deleted ratio exceeds this
+	MaxFileSize     int64   // Compact a file of this size (bytes) if it would shrink by half
+	MaxOperations   int     // Compact after this many operations if the file would shrink by half
+	CompactionRatio float64 // Compact when this share of the entries are deletions
 }
 
 // StorageConfig holds storage format settings
@@ -54,13 +60,14 @@ type KVStore struct {
 	lock      *os.File // Held while a store made by Open is in use
 	dirSynced bool     // The log file's directory entry is on disk; guarded by mu
 	mu        sync.RWMutex
-	memoryMap map[string]string
+	state     *logState // Contents of the log file; valid if isLoaded
 	isLoaded  bool
-	mapMu     sync.RWMutex
+	mapMu     sync.RWMutex // Guards state and isLoaded
 
 	// Auto-compaction fields
 	compactionConfig CompactionConfig
 	operationCount   int
+	retryCompaction  int        // operationCount at which to try again after a failure
 	lastCompaction   int64      // Unix timestamp
 	compactionMu     sync.Mutex // Prevents concurrent compactions
 	isCompacting     bool
@@ -149,7 +156,7 @@ func newStore(logFile string, compactionConfig CompactionConfig, storageConfig S
 	return &KVStore{
 		dataDir:          filepath.Dir(logFile),
 		logFile:          logFile,
-		memoryMap:        make(map[string]string),
+		state:            newLogState(0),
 		isLoaded:         false,
 		compactionConfig: compactionConfig,
 		storageConfig:    storageConfig,
@@ -193,12 +200,10 @@ func (kv *KVStore) PutIfAbsent(key, value string) (existing string, created bool
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
-	if err := kv.loadMemoryMap(); err != nil {
+	existing, exists, err := kv.lookup(key)
+	if err != nil {
 		return "", false, err
 	}
-	kv.mapMu.RLock()
-	existing, exists := kv.memoryMap[key]
-	kv.mapMu.RUnlock()
 	if exists {
 		return existing, false, nil
 	}
@@ -211,6 +216,11 @@ func (kv *KVStore) PutIfAbsent(key, value string) (existing string, created bool
 
 // putLocked stores an already validated key. The caller must hold kv.mu.
 func (kv *KVStore) putLocked(key, value string) error {
+	// Loading after the append would count the new entry twice
+	if err := kv.loadMemoryMap(); err != nil {
+		return err
+	}
+
 	// Use TAB-delimited format for legacy compatibility
 	logEntry := fmt.Sprintf("%s\t%s\n", key, value)
 	offset, err := kv.appendEntry(logEntry)
@@ -218,10 +228,7 @@ func (kv *KVStore) putLocked(key, value string) error {
 		return err
 	}
 
-	// Update memory map after successful write
-	if err := kv.updateMemoryMap(key, value); err != nil {
-		return fmt.Errorf("failed to update memory map: %w", err)
-	}
+	kv.applyToMemoryMap(key, value)
 
 	// Update index if enabled
 	if kv.indexManager.IsEnabled() {
@@ -258,12 +265,10 @@ func (kv *KVStore) Get(key string) (string, error) {
 		_ = key // Prevent staticcheck SA9003 warning about empty branch
 	}
 
-	data, err := kv.buildCurrentState()
+	value, exists, err := kv.lookup(key)
 	if err != nil {
 		return "", err
 	}
-
-	value, exists := data[key]
 	if !exists {
 		return "", fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 	}
@@ -280,12 +285,11 @@ func (kv *KVStore) Delete(key string) error {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
-	data, err := kv.buildCurrentState()
+	_, exists, err := kv.lookup(key)
 	if err != nil {
 		return err
 	}
-
-	if _, exists := data[key]; !exists {
+	if !exists {
 		return fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 	}
 
@@ -295,10 +299,7 @@ func (kv *KVStore) Delete(key string) error {
 		return err
 	}
 
-	// Update memory map after successful write
-	if err := kv.updateMemoryMap(key, deletionMarker); err != nil {
-		return fmt.Errorf("failed to update memory map: %w", err)
-	}
+	kv.applyToMemoryMap(key, deletionMarker)
 
 	// Update index if enabled
 	if kv.indexManager.IsEnabled() {
@@ -381,12 +382,12 @@ func (kv *KVStore) loadMemoryMap() error {
 		reader = NewLogReader(kv.logFile)
 	}
 
-	data, err := reader.ReadAll()
+	state, err := reader.readState()
 	if err != nil {
 		return err
 	}
 
-	kv.memoryMap = data
+	kv.state = state
 	kv.isLoaded = true
 	return nil
 }
@@ -401,28 +402,33 @@ func (kv *KVStore) getMemoryMap() (map[string]string, error) {
 	defer kv.mapMu.RUnlock()
 
 	// Return a copy to prevent external modifications
-	result := make(map[string]string, len(kv.memoryMap))
-	for k, v := range kv.memoryMap {
+	result := make(map[string]string, len(kv.state.values))
+	for k, v := range kv.state.values {
 		result[k] = v
 	}
 	return result, nil
 }
 
-// updateMemoryMap updates the in-memory map with a key-value pair
-func (kv *KVStore) updateMemoryMap(key, value string) error {
+// lookup returns the value of one key without copying the memory map.
+func (kv *KVStore) lookup(key string) (value string, exists bool, err error) {
 	if err := kv.loadMemoryMap(); err != nil {
-		return err
+		return "", false, err
 	}
 
+	kv.mapMu.RLock()
+	defer kv.mapMu.RUnlock()
+
+	value, exists = kv.state.values[key]
+	return value, exists, nil
+}
+
+// applyToMemoryMap records an entry that was just appended to the log file. The
+// caller must hold kv.mu and have loaded the memory map before the append.
+func (kv *KVStore) applyToMemoryMap(key, value string) {
 	kv.mapMu.Lock()
 	defer kv.mapMu.Unlock()
 
-	if IsDeleted(value) {
-		delete(kv.memoryMap, key)
-	} else {
-		kv.memoryMap[key] = value
-	}
-	return nil
+	kv.state.apply(key, value)
 }
 
 // Stats returns statistics about the current memory map
@@ -441,7 +447,7 @@ func (kv *KVStore) GetStats() (Stats, error) {
 	defer kv.mapMu.RUnlock()
 
 	return Stats{
-		MemoryMapSize: len(kv.memoryMap),
+		MemoryMapSize: len(kv.state.values),
 		IsLoaded:      kv.isLoaded,
 	}, nil
 }
@@ -450,32 +456,33 @@ func (kv *KVStore) buildCurrentState() (map[string]string, error) {
 	return kv.getMemoryMap()
 }
 
-// shouldTriggerCompaction checks if auto-compaction should be triggered (thread-safe)
+// shouldTriggerCompaction checks if auto-compaction should be triggered. It runs
+// on every write, so it must not read the log file.
+// The caller must hold kv.mu and have loaded the memory map.
 func (kv *KVStore) shouldTriggerCompaction() bool {
 	if !kv.compactionConfig.Enabled {
 		return false
 	}
 
-	// Check operation count threshold
-	if kv.operationCount >= kv.compactionConfig.MaxOperations {
-		return true
+	// A failed attempt costs as much as a successful one, so do not repeat it on
+	// every write
+	if kv.operationCount < kv.retryCompaction {
+		return false
 	}
 
-	// Check file size threshold
-	if fileInfo, err := os.Stat(kv.logFile); err == nil {
-		if fileInfo.Size() >= kv.compactionConfig.MaxFileSize {
+	kv.mapMu.RLock()
+	liveBytes, deletedRatio := kv.state.liveBytes, kv.state.deletedRatio()
+	kv.mapMu.RUnlock()
+
+	// Check operation count and file size thresholds
+	if fileInfo, err := os.Stat(kv.logFile); err == nil && fileInfo.Size() >= minShrinkFactor*liveBytes {
+		if kv.operationCount >= kv.compactionConfig.MaxOperations || fileInfo.Size() >= kv.compactionConfig.MaxFileSize {
 			return true
 		}
 	}
 
 	// Check compaction ratio (deleted entries ratio)
-	if ratio, err := kv.calculateDeletedRatio(); err == nil {
-		if ratio >= kv.compactionConfig.CompactionRatio {
-			return true
-		}
-	}
-
-	return false
+	return deletedRatio >= kv.compactionConfig.CompactionRatio
 }
 
 // triggerAutoCompactionIfNeeded triggers auto-compaction if conditions are met
@@ -491,6 +498,9 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 
 			// Read under kv.mu, which the caller holds and the goroutine does not
 			operationCount := kv.operationCount
+			kv.mapMu.RLock()
+			deletedRatio := kv.state.deletedRatio()
+			kv.mapMu.RUnlock()
 
 			// Perform compaction asynchronously to avoid deadlock
 			kv.background.Go(func() {
@@ -501,7 +511,7 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 				}()
 
 				fmt.Printf("🗜️ Auto-compaction triggered (ops: %d, ratio: %.2f)\n",
-					operationCount, kv.getCurrentDeletedRatio())
+					operationCount, deletedRatio)
 				if err := kv.performCompactionAsync(); err != nil {
 					fmt.Printf("Warning: auto-compaction failed: %v\n", err)
 				}
@@ -512,51 +522,20 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 	}
 }
 
-// calculateDeletedRatio calculates the ratio of deleted entries in the log
-func (kv *KVStore) calculateDeletedRatio() (float64, error) {
-	// Use shared memory pools if available
-	var reader *LogReader
-	if kv.memoryOptimizer != nil {
-		reader = NewLogReaderWithPools(kv.logFile, kv.memoryOptimizer.GetPools())
-	} else {
-		reader = NewLogReader(kv.logFile)
-	}
-
-	entries, err := reader.ReadAllEntries()
-	if err != nil {
-		return 0, err
-	}
-
-	if len(entries) == 0 {
-		return 0, nil
-	}
-
-	deletedCount := 0
-	for _, entry := range entries {
-		if IsDeleted(entry.Value) {
-			deletedCount++
-		}
-	}
-
-	return float64(deletedCount) / float64(len(entries)), nil
-}
-
-// getCurrentDeletedRatio gets current deleted ratio for logging
-func (kv *KVStore) getCurrentDeletedRatio() float64 {
-	ratio, _ := kv.calculateDeletedRatio()
-	return ratio
-}
-
 // performCompactionAsync performs the actual compaction operation asynchronously
 func (kv *KVStore) performCompactionAsync() error {
 	// Use the existing Compact method which is already thread-safe
 	if err := kv.Compact(); err != nil {
+		kv.mu.Lock()
+		kv.retryCompaction = kv.operationCount + DefaultMaxOperations
+		kv.mu.Unlock()
 		return err
 	}
 
 	// Reset operation counter and update last compaction time
 	kv.mu.Lock()
 	kv.operationCount = 0
+	kv.retryCompaction = 0
 	kv.lastCompaction = getCurrentTimestamp()
 	kv.mu.Unlock()
 
@@ -583,7 +562,12 @@ type MemoryStats struct {
 }
 
 func (kv *KVStore) GetCompactionStats() (CompactionStats, error) {
-	ratio, _ := kv.calculateDeletedRatio()
+	if err := kv.loadMemoryMap(); err != nil {
+		return CompactionStats{}, err
+	}
+	kv.mapMu.RLock()
+	ratio := kv.state.deletedRatio()
+	kv.mapMu.RUnlock()
 
 	var fileSize int64
 	if fileInfo, err := os.Stat(kv.logFile); err == nil {
@@ -596,7 +580,7 @@ func (kv *KVStore) GetCompactionStats() (CompactionStats, error) {
 		LastCompaction:   kv.lastCompaction,
 		DeletedRatio:     ratio,
 		FileSize:         fileSize,
-		NextCompactionAt: kv.compactionConfig.MaxOperations - kv.operationCount,
+		NextCompactionAt: max(0, kv.compactionConfig.MaxOperations-kv.operationCount),
 	}, nil
 }
 
@@ -659,8 +643,6 @@ func (kv *KVStore) GetDetailedMemoryStats() map[string]interface{} {
 
 	// Pool statistics
 	stats["pool_stats"] = map[string]interface{}{
-		"log_entry_gets":      poolStats.LogEntryGets,
-		"log_entry_puts":      poolStats.LogEntryPuts,
 		"buffer_gets":         poolStats.BufferGets,
 		"buffer_puts":         poolStats.BufferPuts,
 		"index_entry_gets":    poolStats.IndexEntryGets,
@@ -672,7 +654,6 @@ func (kv *KVStore) GetDetailedMemoryStats() map[string]interface{} {
 
 	// Efficiency metrics
 	stats["efficiency"] = map[string]interface{}{
-		"log_entry_efficiency":   efficiency.LogEntryEfficiency,
 		"buffer_efficiency":      efficiency.BufferEfficiency,
 		"index_entry_efficiency": efficiency.IndexEntryEfficiency,
 		"overall_efficiency":     efficiency.OverallEfficiency,

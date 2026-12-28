@@ -58,16 +58,6 @@ func BenchmarkMemoryPoolOperations(b *testing.B) {
 	config := DefaultMemoryPoolConfig()
 	pools := NewMemoryPools(config)
 
-	b.Run("LogEntryPool", func(b *testing.B) {
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			entry := pools.GetLogEntry()
-			entry.Key = "benchmark-key"
-			entry.Value = "benchmark-value"
-			pools.PutLogEntry(entry)
-		}
-	})
-
 	b.Run("BufferPool", func(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {

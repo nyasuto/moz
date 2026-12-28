@@ -11,23 +11,21 @@ import (
 
 // MemoryPoolConfig holds memory pool configuration
 type MemoryPoolConfig struct {
-	EnableLogEntryPool bool // Enable LogEntry pooling
-	EnableBufferPool   bool // Enable byte slice pooling
-	EnableIndexPool    bool // Enable IndexEntry pooling
-	InitialBufferSize  int  // Initial buffer size
-	MaxBufferSize      int  // Maximum buffer size
-	GCTargetPercent    int  // Target GC percentage
+	EnableBufferPool  bool // Enable byte slice pooling
+	EnableIndexPool   bool // Enable IndexEntry pooling
+	InitialBufferSize int  // Initial buffer size
+	MaxBufferSize     int  // Maximum buffer size
+	GCTargetPercent   int  // Target GC percentage
 }
 
 // DefaultMemoryPoolConfig returns default memory pool configuration
 func DefaultMemoryPoolConfig() MemoryPoolConfig {
 	return MemoryPoolConfig{
-		EnableLogEntryPool: true,
-		EnableBufferPool:   true,
-		EnableIndexPool:    true,
-		InitialBufferSize:  1024,
-		MaxBufferSize:      64 * 1024, // 64KB
-		GCTargetPercent:    100,
+		EnableBufferPool:  true,
+		EnableIndexPool:   true,
+		InitialBufferSize: 1024,
+		MaxBufferSize:     64 * 1024, // 64KB
+		GCTargetPercent:   100,
 	}
 }
 
@@ -36,7 +34,6 @@ type MemoryPools struct {
 	config MemoryPoolConfig
 
 	// Core pools
-	logEntryPool   sync.Pool
 	bufferPool     sync.Pool
 	indexEntryPool sync.Pool
 
@@ -47,8 +44,6 @@ type MemoryPools struct {
 
 // MemoryPoolStats holds statistics about memory pool usage
 type MemoryPoolStats struct {
-	LogEntryGets       int64
-	LogEntryPuts       int64
 	BufferGets         int64
 	BufferPuts         int64
 	IndexEntryGets     int64
@@ -64,16 +59,6 @@ type MemoryPoolStats struct {
 func NewMemoryPools(config MemoryPoolConfig) *MemoryPools {
 	mp := &MemoryPools{
 		config: config,
-	}
-
-	// Initialize LogEntry pool
-	if config.EnableLogEntryPool {
-		mp.logEntryPool = sync.Pool{
-			New: func() interface{} {
-				mp.incrementAllocation()
-				return &LogEntry{}
-			},
-		}
 	}
 
 	// Initialize buffer pool with size-based allocation
@@ -102,46 +87,6 @@ func NewMemoryPools(config MemoryPoolConfig) *MemoryPools {
 	}
 
 	return mp
-}
-
-// GetLogEntry retrieves a LogEntry from the pool
-func (mp *MemoryPools) GetLogEntry() *LogEntry {
-	if !mp.config.EnableLogEntryPool {
-		return &LogEntry{}
-	}
-
-	mp.statsMutex.Lock()
-	mp.stats.LogEntryGets++
-	mp.statsMutex.Unlock()
-
-	entry, ok := mp.logEntryPool.Get().(*LogEntry)
-	if !ok {
-		return &LogEntry{}
-	}
-
-	// Reset the entry
-	entry.Key = ""
-	entry.Value = ""
-
-	return entry
-}
-
-// PutLogEntry returns a LogEntry to the pool
-func (mp *MemoryPools) PutLogEntry(entry *LogEntry) {
-	if !mp.config.EnableLogEntryPool || entry == nil {
-		return
-	}
-
-	mp.statsMutex.Lock()
-	mp.stats.LogEntryPuts++
-	mp.stats.TotalDeallocations++
-	mp.statsMutex.Unlock()
-
-	// Clear the entry before returning to pool
-	entry.Key = ""
-	entry.Value = ""
-
-	mp.logEntryPool.Put(entry)
 }
 
 // GetBuffer retrieves a byte slice buffer from the pool
@@ -277,11 +222,7 @@ func (mp *MemoryPools) OptimizeGC() {
 func (mp *MemoryPools) GetEfficiency() PoolEfficiency {
 	stats := mp.GetStats()
 
-	var logEntryEfficiency, bufferEfficiency, indexEntryEfficiency float64
-
-	if stats.LogEntryGets > 0 {
-		logEntryEfficiency = float64(stats.LogEntryPuts) / float64(stats.LogEntryGets)
-	}
+	var bufferEfficiency, indexEntryEfficiency float64
 
 	if stats.BufferGets > 0 {
 		bufferEfficiency = float64(stats.BufferPuts) / float64(stats.BufferGets)
@@ -292,17 +233,15 @@ func (mp *MemoryPools) GetEfficiency() PoolEfficiency {
 	}
 
 	return PoolEfficiency{
-		LogEntryEfficiency:   logEntryEfficiency,
 		BufferEfficiency:     bufferEfficiency,
 		IndexEntryEfficiency: indexEntryEfficiency,
-		OverallEfficiency:    (logEntryEfficiency + bufferEfficiency + indexEntryEfficiency) / 3,
+		OverallEfficiency:    (bufferEfficiency + indexEntryEfficiency) / 2,
 		PoolHitRate:          float64(stats.TotalDeallocations) / float64(stats.TotalAllocations),
 	}
 }
 
 // PoolEfficiency holds efficiency metrics for memory pools
 type PoolEfficiency struct {
-	LogEntryEfficiency   float64 // Return rate for LogEntry objects
 	BufferEfficiency     float64 // Return rate for buffer objects
 	IndexEntryEfficiency float64 // Return rate for IndexEntry objects
 	OverallEfficiency    float64 // Overall pool efficiency
