@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,9 +223,57 @@ func TestIncompleteCommandDoesNotTouchTheFile(t *testing.T) {
 
 func TestPartitionedPutIsStored(t *testing.T) {
 	dir := workDir(t)
+	mustMoz(t, dir, "--partitions=4", "del", "missing")
 	mustMoz(t, dir, "--partitions=4", "put", "a", "1")
 	if got := mustMoz(t, dir, "--partitions=4", "get", "a"); !strings.HasSuffix(got, "\n1\n") {
 		t.Errorf("get a = %q", got)
+	}
+}
+
+func TestPartitionedWriteReportsFailure(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not installed")
+	}
+	dir := workDir(t)
+	mustMoz(t, dir, "--partitions=2", "put", "a", "1")
+	for _, args := range [][]string{{"put", "a", "2"}, {"del", "a"}} {
+		// Files can be opened, but not grow
+		cmd := mozCommand(t, dir, append([]string{"--partitions=2"}, args...)...)
+		cmd.Path = shell
+		cmd.Args = append([]string{"sh", "-c", `ulimit -f 0; exec "$0" "$@"`}, cmd.Args...)
+		output, err := cmd.CombinedOutput()
+		if err == nil || strings.Contains(string(output), "✅") || !strings.Contains(string(output), "batch operation failed") {
+			t.Errorf("moz %v without space: %v, output = %q", args, err, output)
+		}
+	}
+	if got := mustMoz(t, dir, "--partitions=2", "get", "a"); !strings.HasSuffix(got, "\n1\n") {
+		t.Errorf("get a = %q", got)
+	}
+}
+
+// Overwriting the large entry starts compactions, which must not drop what other
+// processes have added in the meantime.
+func TestPartitionedParallelPuts(t *testing.T) {
+	dir := workDir(t)
+	const processes, puts = 4, 15
+	large := strings.Repeat("v", 60_000)
+	var wg sync.WaitGroup
+	for process := range processes {
+		wg.Go(func() {
+			for i := range puts {
+				key := fmt.Sprintf("key-%d-%d", process, i)
+				for _, entry := range [][2]string{{key, "1"}, {"large", large}, {"larger", large}} {
+					if output, ok := moz(t, dir, "--partitions=2", "put", entry[0], entry[1]); !ok {
+						t.Errorf("put %s failed: %.200s", entry[0], output)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := strings.Count(mustMoz(t, dir, "--partitions=2", "list"), "key-"); got != processes*puts {
+		t.Errorf("%d keys stored, want %d", got, processes*puts)
 	}
 }
 
@@ -265,6 +314,11 @@ func TestDaemonOwnsTheFile(t *testing.T) {
 	}
 	if output, ok := moz(t, dir, "del", "missing"); ok || !strings.Contains(output, "key not found") {
 		t.Errorf("del of a missing key: success = %v, output = %q", ok, output)
+	}
+
+	mustMoz(t, dir, "--partitions=2", "put", "partitioned", "1") // Not through the daemon
+	if got := mustMoz(t, dir, "--local", "--partitions=2", "get", "partitioned"); !strings.HasSuffix(got, "\n1\n") {
+		t.Errorf("get partitioned = %q", got)
 	}
 
 	other := workDir(t)

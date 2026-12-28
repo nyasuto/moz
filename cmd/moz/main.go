@@ -25,7 +25,7 @@ func main() {
 	var help = flag.Bool("help", false, "Show help message")
 	var useDaemon = flag.Bool("daemon", false, "Use daemon mode for high performance")
 	var forceLocal = flag.Bool("local", false, "Force local execution (bypass daemon)")
-	var partitions = flag.Int("partitions", 1, "Number of partitions for parallel writes (1-16)")
+	var partitions = flag.Int("partitions", 1, "Number of files to spread the keys over (1-16); always use the same number")
 	flag.Parse()
 
 	// Handle help flag
@@ -56,8 +56,9 @@ func main() {
 		return
 	}
 
-	// Auto-optimization: try daemon first unless forced local
-	if !*forceLocal && daemon.IsDaemonRunning() {
+	// Auto-optimization: try daemon first unless forced local. The daemon does not
+	// know partitions, and would use moz.log instead.
+	if !*forceLocal && *partitions <= 1 && daemon.IsDaemonRunning() {
 		err := executeThroughDaemon(command, args[1:])
 		if err == nil {
 			return
@@ -893,8 +894,14 @@ func createStoreOrPartitioned(format, indexType string, partitions int, forWriti
 
 	config := kvstore.DefaultPartitionConfig()
 	config.NumPartitions = partitions
+	config.BatchSize = 1 // Do not report success for what is only buffered
+	config.ReadOnly = !forWriting
 
-	store, err := kvstore.NewPartitionedKVStore(config)
+	var store *kvstore.PartitionedKVStore
+	err := waitForLock(func() (err error) {
+		store, err = kvstore.NewPartitionedKVStore(config)
+		return err
+	})
 	if err != nil {
 		log.Fatalf("Failed to create partitioned store: %v", err)
 	}
@@ -910,6 +917,7 @@ func printUsage() {
 	fmt.Println("  --index <hash|btree|none> - インデックス方式指定 (default: none)")
 	fmt.Println("  --daemon                - デーモンモード使用（高性能）")
 	fmt.Println("  --local                 - ローカル実行強制（デーモンバイパス）")
+	fmt.Println("  --partitions <1-16>     - 複数のファイルに分けて保存（毎回同じ数を指定、default: 1）")
 	fmt.Println("  --help                  - ヘルプメッセージ表示")
 	fmt.Println("")
 	fmt.Println("基本操作:")
