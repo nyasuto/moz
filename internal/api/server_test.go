@@ -25,6 +25,15 @@ func newTestServer(t *testing.T) *Server {
 	return server
 }
 
+func sendWithToken(t *testing.T, server *Server, method, path, body string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+getAuthToken(t, server))
+	resp := httptest.NewRecorder()
+	server.router.ServeHTTP(resp, req)
+	return resp.Code, resp.Body.String()
+}
+
 func getAuthToken(t *testing.T, server *Server) string {
 	loginReq := LoginRequest{
 		Username: "admin",
@@ -223,7 +232,7 @@ func TestPutIfNoneMatch(t *testing.T) {
 	server := newTestServer(t)
 	token := getAuthToken(t, server)
 	send := func(method, value string, conditions ...string) (int, string) {
-		req, _ := http.NewRequest(method, "/api/v1/kv/order-1", strings.NewReader(`{"value":"`+value+`"}`))
+		req, _ := http.NewRequest(method, "/api/v1/kv/key-1", strings.NewReader(`{"value":"`+value+`"}`))
 		req.Header.Set("Authorization", "Bearer "+token)
 		for _, condition := range conditions {
 			req.Header.Add("If-None-Match", condition)
@@ -258,21 +267,69 @@ func TestPutIfNoneMatch(t *testing.T) {
 
 func TestInvalidEntryIsABadRequest(t *testing.T) {
 	server := newTestServer(t)
-	token := getAuthToken(t, server)
 
 	tests := []struct{ name, method, path, body string }{
-		{"newline in value", "PUT", "/api/v1/kv/order-1", `{"value":"a\nb"}`},
-		{"value too large", "PUT", "/api/v1/kv/order-1", `{"value":"` + strings.Repeat("x", 70000) + `"}`},
+		{"newline in value", "PUT", "/api/v1/kv/key-1", `{"value":"a\nb"}`},
+		{"blank value", "PUT", "/api/v1/kv/key-1", `{"value":" "}`},
+		{"deletion marker", "PUT", "/api/v1/kv/key-1", `{"value":"__DELETED__"}`},
+		{"value too large", "PUT", "/api/v1/kv/key-1", `{"value":"` + strings.Repeat("x", 70000) + `"}`},
 		{"newline in new key", "PUT", "/api/v1/kv/a%0Ab", `{"value":"a"}`},
 		{"newline in deleted key", "DELETE", "/api/v1/kv/a%0Ab", ""},
 	}
 	for _, tt := range tests {
-		req, _ := http.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
-		req.Header.Set("Authorization", "Bearer "+token)
+		status, body := sendWithToken(t, server, tt.method, tt.path, tt.body)
+		if status != http.StatusBadRequest || !strings.Contains(body, "INVALID_ENTRY") {
+			t.Errorf("%s: got %d %s, want 400 INVALID_ENTRY", tt.name, status, body)
+		}
+	}
+}
+
+func TestStorageFailureIsNotASuccess(t *testing.T) {
+	dataPath := filepath.Join(t.TempDir(), "test.log")
+	server, err := NewServer(Config{DataPath: dataPath, Auth: testAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.store.Close()
+
+	if status, body := sendWithToken(t, server, "PUT", "/api/v1/kv/key-1", `{"value":"apple"}`); status != http.StatusOK {
+		t.Fatalf("PUT = %d %s", status, body)
+	}
+
+	if err := server.store.Compact(); err != nil { // Makes the next access read the file
+		t.Fatal(err)
+	}
+	if err := os.Remove(dataPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dataPath, 0700); err != nil { // Can be neither read nor written as a file
+		t.Fatal(err)
+	}
+
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		status, body := sendWithToken(t, server, method, "/api/v1/kv/key-1", `{"value":"pear"}`)
+		if status != http.StatusInternalServerError || !strings.Contains(body, method+"_FAILED") {
+			t.Errorf("%s = %d %s, want 500 %s_FAILED", method, status, body, method)
+		}
+	}
+}
+
+func TestLargeBodyIsNotReadIntoMemory(t *testing.T) {
+	server := newTestServer(t)
+	for _, tt := range []struct{ method, path string }{
+		{"POST", "/api/v1/login"},
+		{"PUT", "/api/v1/kv/key-1"},
+	} {
+		body := strings.NewReader(`{"username":"` + strings.Repeat("x", 4*maxBodySize) + `"}`)
+		req, _ := http.NewRequest(tt.method, tt.path, body)
+		req.Header.Set("Authorization", "Bearer "+getAuthToken(t, server))
 		resp := httptest.NewRecorder()
 		server.router.ServeHTTP(resp, req)
-		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "INVALID_ENTRY") {
-			t.Errorf("%s: got %d %s, want 400 INVALID_ENTRY", tt.name, resp.Code, resp.Body.String())
+		if resp.Code != http.StatusBadRequest {
+			t.Errorf("%s %s = %d, want 400", tt.method, tt.path, resp.Code)
+		}
+		if body.Len() < 2*maxBodySize {
+			t.Errorf("%s %s read all but %d bytes of the body", tt.method, tt.path, body.Len())
 		}
 	}
 }

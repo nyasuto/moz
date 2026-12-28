@@ -10,6 +10,11 @@ import (
 	"github.com/nyasuto/moz/internal/kvstore"
 )
 
+// maxBodySize limits what a client can make the server hold in memory, even
+// before it has logged in. It leaves room for the largest entry that the store
+// accepts with every character escaped.
+const maxBodySize = 1024 * 1024
+
 // Config holds the server settings.
 type Config struct {
 	Addr       string // Address to listen on, as host:port
@@ -40,7 +45,7 @@ func NewServer(config Config) (*Server, error) {
 
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
-	router.Use(gin.Logger(), gin.Recovery())
+	router.Use(gin.Logger(), gin.Recovery(), limitBody)
 
 	s := &Server{
 		store:  store,
@@ -51,6 +56,12 @@ func NewServer(config Config) (*Server, error) {
 
 	s.setupRoutes()
 	return s, nil
+}
+
+// limitBody makes reading a larger request body fail, which the handlers report
+// as an invalid request.
+func limitBody(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodySize)
 }
 
 func (s *Server) setupRoutes() {

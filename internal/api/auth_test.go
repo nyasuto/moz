@@ -120,10 +120,10 @@ func TestNewAuthManagerRejectsIncompleteCredentials(t *testing.T) {
 	}{
 		{"nothing", AuthConfig{}, false},
 		{"only a JWT secret", AuthConfig{JWTSecret: "s"}, false},
-		{"username only", AuthConfig{Username: "shop"}, false},
+		{"username only", AuthConfig{Username: "user"}, false},
 		{"password only", AuthConfig{Password: "pw"}, false},
-		{"username only with API key", AuthConfig{Username: "shop", APIKey: "k"}, false},
-		{"username and password", AuthConfig{Username: "shop", Password: "pw"}, true},
+		{"username only with API key", AuthConfig{Username: "user", APIKey: "k"}, false},
+		{"username and password", AuthConfig{Username: "user", Password: "pw"}, true},
 		{"API key", AuthConfig{APIKey: "k"}, true},
 	}
 	for _, tt := range tests {
@@ -136,7 +136,7 @@ func TestNewAuthManagerRejectsIncompleteCredentials(t *testing.T) {
 }
 
 func TestAPIKey(t *testing.T) {
-	auth, err := NewAuthManager(AuthConfig{APIKey: "shop-key"})
+	auth, err := NewAuthManager(AuthConfig{APIKey: "test-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestAPIKey(t *testing.T) {
 	server.auth = auth
 
 	for header, want := range map[string]int{
-		"ApiKey shop-key": http.StatusOK,
+		"ApiKey test-key": http.StatusOK,
 		"ApiKey wrong":    http.StatusUnauthorized,
 		"ApiKey ":         http.StatusUnauthorized,
 	} {
@@ -161,13 +161,34 @@ func TestAPIKey(t *testing.T) {
 	}
 }
 
+func TestPasswordNeedsItsUsername(t *testing.T) {
+	auth, err := NewAuthManager(AuthConfig{Username: "user", Password: "pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		username, password string
+		want               bool
+	}{
+		{"user", "pw", true},
+		{"other", "pw", false},
+		{"", "pw", false},
+		{"user", "other", false},
+		{"user", "", false},
+	} {
+		if got := auth.validPassword(tt.username, tt.password); got != tt.want {
+			t.Errorf("validPassword(%q, %q) = %v, want %v", tt.username, tt.password, got, tt.want)
+		}
+	}
+}
+
 func TestJWTSecret(t *testing.T) {
 	tokenFrom := func(config AuthConfig) (string, *AuthManager) {
 		auth, err := NewAuthManager(config)
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, _, err := auth.GenerateJWT("shop")
+		token, _, err := auth.GenerateJWT("user")
 		if err != nil {
 			t.Fatal(err)
 		}

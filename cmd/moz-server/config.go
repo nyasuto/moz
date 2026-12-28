@@ -59,7 +59,7 @@ func parseOptions(args []string, getenv func(string) string, output io.Writer) (
 		"Address to listen on; use :8080 to accept connections from other machines")
 	port := flags.String("port", "", "Port to listen on at "+defaultHost+" (use -addr for other addresses)")
 	dataPath := flags.String("data", filepath.Join(getenv("MOZ_DATA_DIR"), kvstore.LogFileName),
-		"Path to the data file; its directory must exist")
+		"Path to the data file, which only one server can use at a time; its directory must exist")
 	sync := flags.String("sync", "always",
 		"When to flush writes to disk: always (before reporting success) or none (left to the OS)")
 	demo := flags.Bool("demo", false,
@@ -81,6 +81,12 @@ func parseOptions(args []string, getenv func(string) string, output io.Writer) (
 			return options{}, errors.New("use either -addr or -port, not both")
 		}
 		opts.server.Addr = net.JoinHostPort(defaultHost, *port)
+	}
+
+	if _, port, err := net.SplitHostPort(opts.server.Addr); err != nil {
+		return options{}, fmt.Errorf("invalid address: %w", err)
+	} else if port == "" { // Would listen on a random port
+		return options{}, fmt.Errorf("invalid address %q: missing port", opts.server.Addr)
 	}
 
 	switch *sync {

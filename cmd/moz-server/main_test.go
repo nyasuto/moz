@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -23,8 +24,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func serverCommand(dir string, env []string, args ...string) *exec.Cmd {
-	cmd := exec.Command(os.Args[0], args...)
+func serverCommand(t *testing.T, dir string, env []string, args ...string) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], args...)
 	cmd.Dir = dir
 	cmd.Env = append(env, "MOZ_SERVER_TEST_PROCESS=1")
 	return cmd
@@ -34,7 +38,11 @@ func serverCommand(dir string, env []string, args ...string) *exec.Cmd {
 // kills it without warning.
 func startServer(t *testing.T, dir string, env []string, args ...string) (string, func()) {
 	t.Helper()
-	cmd := serverCommand(dir, env, args...)
+	return startCommand(t, serverCommand(t, dir, env, args...))
+}
+
+func startCommand(t *testing.T, cmd *exec.Cmd) (string, func()) {
+	t.Helper()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +82,7 @@ func request(t *testing.T, method, url, body string) (int, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "ApiKey shop-key")
+	req.Header.Set("Authorization", "ApiKey test-key")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -92,11 +100,11 @@ func TestDataSurvivesKillAndRestart(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "data"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"MOZ_API_KEY=shop-key"}
-	args := []string{"-addr", "127.0.0.1:0", "-data", "data/shop.bin"}
+	env := []string{"MOZ_API_KEY=test-key"}
+	args := []string{"-addr", "127.0.0.1:0", "-data", "data/store.bin"}
 
 	url, kill := startServer(t, dir, env, args...)
-	if status, body := request(t, "PUT", url+"/api/v1/kv/order-1", `{"value":"apple"}`); status != http.StatusOK {
+	if status, body := request(t, "PUT", url+"/api/v1/kv/key-1", `{"value":"apple"}`); status != http.StatusOK {
 		t.Fatalf("PUT = %d %s", status, body)
 	}
 	kill()
@@ -105,14 +113,31 @@ func TestDataSurvivesKillAndRestart(t *testing.T) {
 		t.Errorf("moz.log was created in the working directory: %v", err)
 	}
 	url, _ = startServer(t, dir, env, args...)
-	status, body := request(t, "GET", url+"/api/v1/kv/order-1", "")
+	status, body := request(t, "GET", url+"/api/v1/kv/key-1", "")
 	if status != http.StatusOK || !strings.Contains(body, `"value":"apple"`) {
 		t.Errorf("GET after restart = %d %s", status, body)
 	}
 }
 
+func TestSecondServerCannotUseTheSameData(t *testing.T) {
+	dir := t.TempDir()
+	env := []string{"MOZ_API_KEY=test-key"}
+	url, _ := startServer(t, dir, env, "-addr", "127.0.0.1:0", "-data", "store.log")
+	if status, body := request(t, "PUT", url+"/api/v1/kv/key-1", `{"value":"apple"}`); status != http.StatusOK {
+		t.Fatalf("PUT = %d %s", status, body)
+	}
+
+	output, err := serverCommand(t, dir, env, "-addr", "127.0.0.1:0", "-data", "store.log").CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "in use by another process") {
+		t.Errorf("second server: error = %v, output = %q", err, output)
+	}
+	if status, body := request(t, "GET", url+"/api/v1/kv/key-1", ""); status != http.StatusOK {
+		t.Errorf("GET from the first server = %d %s", status, body)
+	}
+}
+
 func TestListensOnLoopbackUnlessTold(t *testing.T) {
-	env := []string{"MOZ_API_KEY=shop-key"}
+	env := []string{"MOZ_API_KEY=test-key"}
 	tests := []struct {
 		name string
 		args []string
@@ -145,12 +170,12 @@ func TestServerRefusesToStart(t *testing.T) {
 	}{
 		{"no credentials", nil, nil, "no credentials configured"},
 		{"password without username", []string{"MOZ_PASSWORD=pw"}, nil, "must be set together"},
-		{"missing data directory", []string{"MOZ_API_KEY=k"}, []string{"-data", "missing/shop.log"}, "failed to open data file"},
+		{"missing data directory", []string{"MOZ_API_KEY=k"}, []string{"-data", "missing/store.log"}, "failed to find data directory"},
 		{"bad address", []string{"MOZ_API_KEY=k"}, []string{"-addr", "8080"}, "missing port in address"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			output, err := serverCommand(t.TempDir(), tt.env, tt.args...).CombinedOutput()
+			output, err := serverCommand(t, t.TempDir(), tt.env, tt.args...).CombinedOutput()
 			if err == nil || !strings.Contains(string(output), tt.want) {
 				t.Errorf("error = %v, output = %q, want one containing %q", err, output, tt.want)
 			}

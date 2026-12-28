@@ -224,7 +224,7 @@ curl -X GET http://localhost:8080/api/v1/kv/user123 \
   -H "Authorization: Bearer $TOKEN"
 
 # まだないキーのときだけ書き込む（すでにあれば 412 を返し、値は変えない）
-curl -X PUT http://localhost:8080/api/v1/kv/order-1 \
+curl -X PUT http://localhost:8080/api/v1/kv/user123 \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -H "If-None-Match: *" \
@@ -244,7 +244,7 @@ curl -X GET http://localhost:8080/api/v1/stats \
 openssl rand -hex 32 > /etc/moz/api-key && chmod 600 /etc/moz/api-key
 
 MOZ_API_KEY_FILE=/etc/moz/api-key \
-  ./bin/moz-server --addr 127.0.0.1:8080 --data /srv/moz/shop.log
+  ./bin/moz-server --addr 127.0.0.1:8080 --data /srv/moz/data.log
 
 curl http://127.0.0.1:8080/api/v1/kv/user123 \
   -H "Authorization: ApiKey $(cat /etc/moz/api-key)"
@@ -264,7 +264,18 @@ curl http://127.0.0.1:8080/api/v1/kv/user123 \
 | `MOZ_API_KEY` | 期限のない API キー。`Authorization: ApiKey <キー>` で送る |
 | `JWT_SECRET` | トークンの署名鍵。未設定なら起動ごとに乱数で作るので、再起動すると発行済みのトークンは使えなくなる |
 
-保存できる値には制限があります。改行を含む値と、キーと合わせて約 64 KB を超える値は、`400` で断ります。改行が必要なら、JSON などに変換してから保存してください。
+1 件を 1 行のテキストとして保存するため、次のキーと値は、同じ形で読み戻せないので `400` で断ります。値の改行や空白は、JSON などに変換すれば保存できます。
+
+- 改行を含むキーと値、タブを含むキー
+- 空のキーと値、空白で始まるキー、空白で終わる値
+- 削除の目印に使う `__DELETED__` という値
+- 合わせて約 64 KB を超えるキーと値
+
+データファイルを使えるのは、同時に 1 つのサーバーだけです。2 つ目は起動しません（Linux、macOS、BSD。`データファイル名.lock` で確かめます）。`moz` コマンドとシェル版はこれを確かめないので、サーバーの稼働中に同じファイルへ使わないでください。書いた内容がサーバーから見えず、ファイルの整理のときに消えます。
+
+moz のデータではない行があるファイルを `--data` に渡すと、何も変えずに起動をやめます。書き込みの途中で止まった最後の行は、起動時に `データファイル名.incomplete` へ移します。
+
+`JWT_SECRET` を固定しているときは、パスワードを変えても、発行済みのトークンが最長 24 時間使えます。すぐに無効にするには `JWT_SECRET` も変えてください。
 
 どの環境変数も、名前に `_FILE` を付けるとファイルから読みます。ログイン情報が何もないと、サーバーは起動しません。
 
