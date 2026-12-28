@@ -51,9 +51,9 @@ var ErrInUse = errors.New("data file is in use by another process")
 //     would swallow the next entry, and
 //   - keeps other processes from opening the same file with Open.
 //
-// The last point does not cover stores made by NewWithConfig, such as the CLI's,
-// or the shell version. While a store is open they must not write to its file:
-// the store does not see their entries, and drops them when it compacts.
+// The last point does not cover stores made by NewWithConfig or the shell version.
+// While a store is open they must not write to its file: the store does not see
+// their entries, and drops them when it compacts.
 func Open(path string, compactionConfig CompactionConfig, storageConfig StorageConfig) (kv *KVStore, err error) {
 	if storageConfig.Format == "binary" {
 		return nil, fmt.Errorf("binary format is not supported: %s", path)

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -55,14 +57,18 @@ func main() {
 
 	// Auto-optimization: try daemon first unless forced local
 	if !*forceLocal && daemon.IsDaemonRunning() {
-		if err := executeThroughDaemon(command, args[1:]); err == nil {
+		err := executeThroughDaemon(command, args[1:])
+		if err == nil {
 			return
 		}
-		// If daemon execution fails, fall back to local execution
+		if errors.Is(err, daemon.ErrRejected) {
+			log.Fatalf("Error: %v", err)
+		}
+		// The daemon does not know the command or cannot be reached
 	}
 
 	// Create store with partition support
-	store := createStoreOrPartitioned(*format, *indexType, *partitions)
+	store := createStoreOrPartitioned(*format, *indexType, *partitions, changesData(command))
 
 	// Show partition info if using partitions
 	if *partitions > 1 {
@@ -397,6 +403,21 @@ func main() {
 		printUsage()
 		os.Exit(1)
 	}
+
+	if kv, ok := store.(*kvstore.KVStore); ok {
+		closeStore(kv)
+	}
+}
+
+// changesData reports whether a command writes to the data file. Such commands
+// must open it with openForWriting. The others also work while a server uses it.
+func changesData(command string) bool {
+	switch command {
+	case "put", "del", "delete", "compact":
+		return true
+	default:
+		return false
+	}
 }
 
 // executeThroughDaemon executes command through daemon for high performance
@@ -485,8 +506,7 @@ func handleDaemonCommands(args []string, format, indexType string) {
 			return
 		}
 
-		// Create store
-		store := createStore(format, indexType)
+		store := openForWriting(format, indexType)
 
 		// Create and start daemon
 		dm := daemon.NewDaemonManager(store)
@@ -517,6 +537,7 @@ func handleDaemonCommands(args []string, format, indexType string) {
 		if err := daemon.RemovePIDFile(); err != nil {
 			log.Printf("Warning: Failed to remove PID file: %v", err)
 		}
+		closeStore(store)
 		fmt.Println("✅ Daemon stopped")
 
 	case "stop":
@@ -607,10 +628,16 @@ func handleBatchCommand(args []string, format, indexType string, useDaemon bool)
 	}
 
 	// Local batch execution
-	store := createStore(format, indexType)
+	var store *kvstore.KVStore
+	if slices.ContainsFunc(operations, func(op batch.Operation) bool { return changesData(op.Type) }) {
+		store = openForWriting(format, indexType)
+	} else {
+		store = createStore(format, indexType)
+	}
 	executor := batch.NewBatchExecutor(store)
 
 	results := executor.Execute(operations)
+	closeStore(store)
 
 	// Display results
 	for i, result := range results {
@@ -657,7 +684,7 @@ func handlePoolCommands(args []string, format, indexType string) {
 			}
 		}
 
-		store := createStore(format, indexType)
+		store := openForWriting(format, indexType)
 		pool := pool.NewProcessPool(workerSize, queueSize, store)
 
 		if err := pool.Start(); err != nil {
@@ -677,6 +704,7 @@ func handlePoolCommands(args []string, format, indexType string) {
 		if err := pool.Stop(); err != nil {
 			log.Printf("Error stopping pool: %v", err)
 		}
+		closeStore(store)
 
 		fmt.Println("✅ Process pool stopped")
 
@@ -695,7 +723,8 @@ func handlePoolCommands(args []string, format, indexType string) {
 			}
 		}
 
-		store := createStore(format, indexType)
+		store := openForWriting(format, indexType)
+		defer closeStore(store)
 		pool := pool.NewProcessPool(workerSize, 1000, store)
 
 		if err := pool.Start(); err != nil {
@@ -742,8 +771,50 @@ func handlePoolCommands(args []string, format, indexType string) {
 	}
 }
 
-// createStore creates a KVStore with the specified configuration
+// lockTimeout is how long to wait for another process to release the data file.
+// It is meant for other moz commands, which are done in a moment, and not for a
+// server.
+const lockTimeout = 2 * time.Second
+
+// createStore returns a store for commands that only read. It neither locks nor
+// repairs the data file, so writing through it can lose entries.
 func createStore(format, indexType string) *kvstore.KVStore {
+	return kvstore.NewWithConfig(storeConfig(format, indexType))
+}
+
+// openForWriting opens the same store for commands that change it, or exits if
+// another process uses it. The caller must pass the store to closeStore.
+func openForWriting(format, indexType string) *kvstore.KVStore {
+	compactionConfig, storageConfig := storeConfig(format, indexType)
+	path, err := kvstore.DataFile(storageConfig)
+	if err != nil {
+		log.Fatalf("Error opening store: %v", err)
+	}
+	// The format only selects the file: the store writes text to both files. Open
+	// refuses a file that holds converted, really binary entries.
+	storageConfig.Format = "text"
+
+	deadline := time.Now().Add(lockTimeout)
+	for {
+		store, err := kvstore.Open(path, compactionConfig, storageConfig)
+		if err == nil {
+			return store
+		}
+		if !errors.Is(err, kvstore.ErrInUse) || time.Now().After(deadline) {
+			log.Fatalf("Error opening store: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// closeStore waits for a compaction that the last write may have started.
+func closeStore(store *kvstore.KVStore) {
+	if err := store.Close(); err != nil {
+		log.Fatalf("Error closing store: %v", err)
+	}
+}
+
+func storeConfig(format, indexType string) (kvstore.CompactionConfig, kvstore.StorageConfig) {
 	storageConfig := kvstore.StorageConfig{
 		Format:     format,
 		TextFile:   "moz.log",
@@ -759,7 +830,7 @@ func createStore(format, indexType string) *kvstore.KVStore {
 		CompactionRatio: 0.5,
 	}
 
-	return kvstore.NewWithConfig(compactionConfig, storageConfig)
+	return compactionConfig, storageConfig
 }
 
 // StoreInterface defines the common interface for both regular and partitioned stores
@@ -783,8 +854,11 @@ type ExtendedStoreInterface interface {
 	ValidateIndex() error
 }
 
-func createStoreOrPartitioned(format, indexType string, partitions int) StoreInterface {
+func createStoreOrPartitioned(format, indexType string, partitions int, forWriting bool) StoreInterface {
 	if partitions <= 1 {
+		if forWriting {
+			return openForWriting(format, indexType)
+		}
 		return createStore(format, indexType)
 	}
 
