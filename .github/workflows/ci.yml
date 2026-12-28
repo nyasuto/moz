@@ -69,6 +69,7 @@ jobs:
           go-version-input: 'stable'
           go-package: './...'
           repo-checkout: false
+          cache: false  # 上の setup-go が復元済み。二重に展開すると tar が失敗する
 
   performance-tests:
     name: 📊 性能テスト
@@ -290,6 +291,8 @@ jobs:
     steps:
       - name: 📥 チェックアウト
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}  # 既定ではマージコミットを見てしまう
         
       - name: 🔍 ブランチ名チェック
         run: |
@@ -317,7 +320,7 @@ jobs:
           commit_message=$(git log -1 --pretty=format:"%s")
           echo "コミットメッセージ: $commit_message"
           
-          if ! echo "$commit_message" | grep -E "^(feat|fix|docs|style|refactor|test|chore|ci):"; then
+          if ! echo "$commit_message" | grep -E "^(feat|fix|docs|style|refactor|perf|test|chore|ci)(\([^)]+\))?!?: "; then
             echo "⚠️ コミットメッセージがConventional Commits形式に従っていません"
             echo "📋 推奨形式: type: description"
             echo "例: feat: 新機能を追加"

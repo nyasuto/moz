@@ -21,12 +21,3 @@ updates:
       interval: "weekly"
       day: "monday"
       time: "09:00"
-
-  # Docker dependencies (if any Dockerfiles are added in the future)
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-   
