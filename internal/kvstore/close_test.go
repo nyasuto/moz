@@ -11,7 +11,7 @@ import (
 // otherwise go on writing after the caller has moved on to the files.
 func TestCloseWaitsForCompaction(t *testing.T) {
 	// Every write asks for a compaction, so one runs when Close is called
-	always := CompactionConfig{Enabled: true, MaxOperations: 1, MaxFileSize: DefaultMaxFileSize, CompactionRatio: 1}
+	always := CompactionConfig{Enabled: true, MaxOperations: 1, MaxFileSize: DefaultMaxFileSize, CompactionRatio: 0}
 	const entries = 200
 
 	tests := []struct {
