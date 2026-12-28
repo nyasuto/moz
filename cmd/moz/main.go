@@ -80,7 +80,7 @@ func main() {
 	switch command {
 	case "put":
 		key, value := args[1], args[2]
-		if err := store.Put(key, value); err != nil {
+		if err := errors.Join(store.Put(key, value), flushStore(store)); err != nil {
 			log.Fatalf("Error putting key-value: %v", err)
 		}
 		if *partitions > 1 {
@@ -103,7 +103,7 @@ func main() {
 
 	case "del", "delete":
 		key := args[1]
-		if err := store.Delete(key); err != nil {
+		if err := errors.Join(store.Delete(key), flushStore(store)); err != nil {
 			log.Fatalf("Error deleting key: %v", err)
 		}
 		fmt.Printf("✅ Deleted: %s\n", key)
@@ -828,6 +828,15 @@ func openForWriting(format, indexType string) *kvstore.KVStore {
 	return store
 }
 
+// flushStore stores what a partitioned store has only buffered, so that success is
+// not reported before that.
+func flushStore(store StoreInterface) error {
+	if partitioned, ok := store.(*kvstore.PartitionedKVStore); ok {
+		return partitioned.FlushAll()
+	}
+	return nil
+}
+
 // closeStore stores what is still buffered, and waits for a compaction that the
 // last write may have started.
 func closeStore(store StoreInterface) {
@@ -893,8 +902,13 @@ func createStoreOrPartitioned(format, indexType string, partitions int, forWriti
 
 	config := kvstore.DefaultPartitionConfig()
 	config.NumPartitions = partitions
+	config.ReadOnly = !forWriting
 
-	store, err := kvstore.NewPartitionedKVStore(config)
+	var store *kvstore.PartitionedKVStore
+	err := waitForLock(func() (err error) {
+		store, err = kvstore.NewPartitionedKVStore(config)
+		return err
+	})
 	if err != nil {
 		log.Fatalf("Failed to create partitioned store: %v", err)
 	}

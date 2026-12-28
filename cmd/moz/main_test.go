@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,9 +223,47 @@ func TestIncompleteCommandDoesNotTouchTheFile(t *testing.T) {
 
 func TestPartitionedPutIsStored(t *testing.T) {
 	dir := workDir(t)
+	mustMoz(t, dir, "--partitions=4", "del", "missing")
 	mustMoz(t, dir, "--partitions=4", "put", "a", "1")
 	if got := mustMoz(t, dir, "--partitions=4", "get", "a"); !strings.HasSuffix(got, "\n1\n") {
 		t.Errorf("get a = %q", got)
+	}
+}
+
+func TestPartitionedPutReportsFailure(t *testing.T) {
+	dir := workDir(t)
+	logFile := filepath.Join(dir, "data", "partitions", "partition_0", "moz_p0.log")
+	mustMoz(t, dir, "--partitions=2", "list") // Creates the directories
+	if err := os.MkdirAll(logFile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if output, ok := moz(t, dir, "--partitions=2", "put", "a", "1"); ok || strings.Contains(output, "Stored") {
+		t.Errorf("success = %v, output = %q", ok, output)
+	}
+}
+
+// Overwriting the large entry starts compactions, which must not drop what other
+// processes have added in the meantime.
+func TestPartitionedParallelPuts(t *testing.T) {
+	dir := workDir(t)
+	const processes, puts = 4, 15
+	large := strings.Repeat("v", 60_000)
+	var wg sync.WaitGroup
+	for process := range processes {
+		wg.Go(func() {
+			for i := range puts {
+				key := fmt.Sprintf("key-%d-%d", process, i)
+				for _, entry := range [][2]string{{key, "1"}, {"large", large}, {"larger", large}} {
+					if output, ok := moz(t, dir, "--partitions=2", "put", entry[0], entry[1]); !ok {
+						t.Errorf("put %s failed: %.200s", entry[0], output)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := strings.Count(mustMoz(t, dir, "--partitions=2", "list"), "key-"); got != processes*puts {
+		t.Errorf("%d keys stored, want %d", got, processes*puts)
 	}
 }
 

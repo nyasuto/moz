@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ type PartitionConfig struct {
 	DataDir       string        // Base directory for partition files
 	BatchSize     int           // Batch size for group writes
 	FlushInterval time.Duration // Interval for auto-flush
+	ReadOnly      bool          // Do not lock the files, and make writes fail; see StorageConfig
 }
 
 // DefaultPartitionConfig returns default partition configuration
@@ -40,7 +42,8 @@ type Partition struct {
 	id          int
 	store       *KVStore
 	batchBuffer []*BatchEntry
-	bufferMutex sync.Mutex
+	bufferMutex sync.Mutex // Guards batchBuffer and lastFlush
+	flushMutex  sync.Mutex // Held during a flush; taken before bufferMutex
 	lastFlush   time.Time
 }
 
@@ -68,7 +71,10 @@ type PartitionedKVStore struct {
 	flushWg     sync.WaitGroup
 }
 
-// NewPartitionedKVStore creates a new partitioned KV store
+// NewPartitionedKVStore opens the partitions in config.DataDir, creating them if
+// needed. Like Open, it fails with ErrInUse if another process has them open,
+// unless config.ReadOnly is set. The caller must Close the store: Put and Delete
+// only buffer, and Close reports whether the last entries were stored.
 func NewPartitionedKVStore(config PartitionConfig) (*PartitionedKVStore, error) {
 	if config.NumPartitions < 1 || config.NumPartitions > 16 {
 		return nil, fmt.Errorf("invalid partition count: %d (must be 1-16)", config.NumPartitions)
@@ -91,6 +97,9 @@ func NewPartitionedKVStore(config PartitionConfig) (*PartitionedKVStore, error) 
 	for i := 0; i < config.NumPartitions; i++ {
 		partition, err := store.createPartition(i)
 		if err != nil {
+			for _, opened := range store.partitions[:i] {
+				_ = opened.store.Close()
+			}
 			return nil, fmt.Errorf("failed to create partition %d: %w", i, err)
 		}
 		store.partitions[i] = partition
@@ -119,6 +128,7 @@ func (pks *PartitionedKVStore) createPartition(id int) (*Partition, error) {
 		BinaryFile: fmt.Sprintf("moz_p%d.bin", id),
 		IndexType:  "none", // Disable per-partition indexing for now
 		IndexFile:  fmt.Sprintf("moz_p%d.idx", id),
+		ReadOnly:   pks.config.ReadOnly,
 	}
 
 	compactionConfig := CompactionConfig{
@@ -128,11 +138,15 @@ func (pks *PartitionedKVStore) createPartition(id int) (*Partition, error) {
 		CompactionRatio: DefaultCompactionRatio,
 	}
 
-	store := NewWithConfig(compactionConfig, storageConfig)
-	store.dataDir = partitionDir
-
-	// Update log file path
-	store.logFile = filepath.Join(partitionDir, storageConfig.TextFile)
+	path := filepath.Join(partitionDir, storageConfig.TextFile)
+	open := Open
+	if pks.config.ReadOnly {
+		open = newStore
+	}
+	store, err := open(path, compactionConfig, storageConfig)
+	if err != nil {
+		return nil, err
+	}
 
 	partition := &Partition{
 		id:          id,
@@ -268,54 +282,57 @@ func (pks *PartitionedKVStore) List() ([]string, error) {
 	return allKeys, nil
 }
 
-// flushPartition flushes a single partition's batch buffer
+// flushPartition writes a partition's buffered entries to its store. Entries stay
+// in the buffer until they are written, so that Get always finds them and a
+// failure keeps the rest for the next attempt.
 func (pks *PartitionedKVStore) flushPartition(partition *Partition) error {
+	// Two flushes at once could write an old value over a newer one
+	partition.flushMutex.Lock()
+	defer partition.flushMutex.Unlock()
+
 	partition.bufferMutex.Lock()
-	if len(partition.batchBuffer) == 0 {
-		partition.bufferMutex.Unlock()
-		return nil
-	}
-
-	// Copy buffer for processing
-	buffer := make([]*BatchEntry, len(partition.batchBuffer))
-	copy(buffer, partition.batchBuffer)
-
-	// Clear buffer and update flush time
-	partition.batchBuffer = partition.batchBuffer[:0]
+	batch := slices.Clone(partition.batchBuffer)
 	partition.lastFlush = time.Now()
 	partition.bufferMutex.Unlock()
 
-	// Process batch entries
-	for _, entry := range buffer {
-		var err error
-		switch entry.Operation {
-		case "PUT":
-			err = partition.store.Put(entry.Key, entry.Value)
-		case "DELETE":
-			err = partition.store.Delete(entry.Key)
+	written := 0
+	var err error
+	for _, entry := range batch {
+		if err = partition.write(entry); err != nil {
+			err = fmt.Errorf("batch operation failed on partition %d: %w", partition.id, err)
+			break
 		}
+		written++
+	}
 
-		if err != nil {
-			// Return entry to pool and return error
-			pks.entryPool.Put(entry)
-			return fmt.Errorf("batch operation failed on partition %d: %w", partition.id, err)
-		}
+	partition.bufferMutex.Lock()
+	partition.batchBuffer = slices.Delete(partition.batchBuffer, 0, written)
+	partition.bufferMutex.Unlock()
 
-		// Return entry to pool
+	for _, entry := range batch[:written] {
 		pks.entryPool.Put(entry)
 	}
-
-	return nil
+	return err
 }
 
-// FlushAll flushes all partition buffers
-func (pks *PartitionedKVStore) FlushAll() error {
-	for _, partition := range pks.partitions {
-		if err := pks.flushPartition(partition); err != nil {
-			return err
-		}
+func (p *Partition) write(entry *BatchEntry) error {
+	if entry.Operation == "PUT" {
+		return p.store.Put(entry.Key, entry.Value)
 	}
-	return nil
+	err := p.store.Delete(entry.Key)
+	if errors.Is(err, ErrKeyNotFound) {
+		return nil // Delete has already reported success, without looking
+	}
+	return err
+}
+
+// FlushAll flushes all partition buffers. It tries all of them even if one fails.
+func (pks *PartitionedKVStore) FlushAll() error {
+	var err error
+	for _, partition := range pks.partitions {
+		err = errors.Join(err, pks.flushPartition(partition))
+	}
+	return err
 }
 
 // backgroundFlush runs periodic flush operations
@@ -341,9 +358,7 @@ func (pks *PartitionedKVStore) backgroundFlush() {
 				}
 			}
 		case <-pks.flushStop:
-			// Final flush before shutdown
-			_ = pks.FlushAll()
-			return
+			return // Close does the final flush, because it can report a failure
 		}
 	}
 }
