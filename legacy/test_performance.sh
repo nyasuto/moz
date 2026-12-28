@@ -86,7 +86,7 @@ test_list_operation() {
     echo "📋 LIST 操作テスト"
 
     local duration
-    duration=$(measure_time ./list.sh >/dev/null)
+    duration=$(measure_time bash -c './list.sh >/dev/null')
     duration=${duration:-0.001}
 
     log_result "list" "$duration" "1"
@@ -96,7 +96,7 @@ test_filter_operation() {
     echo "🔎 FILTER 操作テスト"
 
     local duration
-    duration=$(measure_time ./filter.sh "test_key_1" >/dev/null)
+    duration=$(measure_time bash -c './filter.sh "test_key_1" >/dev/null')
     duration=${duration:-0.001}
 
     log_result "filter" "$duration" "1"
