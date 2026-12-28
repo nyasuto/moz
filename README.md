@@ -223,6 +223,13 @@ curl -X PUT http://localhost:8080/api/v1/kv/user123 \
 curl -X GET http://localhost:8080/api/v1/kv/user123 \
   -H "Authorization: Bearer $TOKEN"
 
+# まだないキーのときだけ書き込む（すでにあれば 412 を返し、値は変えない）
+curl -X PUT http://localhost:8080/api/v1/kv/order-1 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "If-None-Match: *" \
+  -d '{"value":"apple"}'
+
 # ヘルスチェック（認証不要）
 curl http://localhost:8080/api/v1/health
 

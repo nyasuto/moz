@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -24,8 +25,24 @@ func (s *Server) putKey(c *gin.Context) {
 		return
 	}
 
-	if err := s.store.Put(key, req.Value); err != nil {
+	created := true
+	var err error
+	if condition := c.Request.Header.Values("If-None-Match"); len(condition) == 0 {
+		err = s.store.Put(key, req.Value)
+	} else if len(condition) == 1 && strings.TrimSpace(condition[0]) == "*" {
+		_, created, err = s.store.PutIfAbsent(key, req.Value)
+	} else {
+		// Entity tags are not supported. Overwriting here could lose data that
+		// the client meant to protect.
+		s.errorResponse(c, http.StatusBadRequest, "INVALID_CONDITION", "If-None-Match only supports *")
+		return
+	}
+	if err != nil {
 		s.errorResponse(c, http.StatusInternalServerError, "PUT_FAILED", err.Error())
+		return
+	}
+	if !created {
+		s.errorResponse(c, http.StatusPreconditionFailed, "KEY_EXISTS", "Key already exists: "+key)
 		return
 	}
 

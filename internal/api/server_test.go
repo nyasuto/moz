@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -214,5 +215,42 @@ func TestList(t *testing.T) {
 
 	if response.Status != "success" {
 		t.Errorf("Expected success status, got %s", response.Status)
+	}
+}
+
+func TestPutIfNoneMatch(t *testing.T) {
+	server := newTestServer(t)
+	token := getAuthToken(t, server)
+	send := func(method, value string, conditions ...string) (int, string) {
+		req, _ := http.NewRequest(method, "/api/v1/kv/order-1", strings.NewReader(`{"value":"`+value+`"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		for _, condition := range conditions {
+			req.Header.Add("If-None-Match", condition)
+		}
+		resp := httptest.NewRecorder()
+		server.router.ServeHTTP(resp, req)
+		return resp.Code, resp.Body.String()
+	}
+
+	steps := []struct {
+		name       string
+		value      string
+		conditions []string
+		status     int
+		stored     string
+	}{
+		{"new key", "first", []string{"*"}, http.StatusOK, "first"},
+		{"existing key", "second", []string{"*"}, http.StatusPreconditionFailed, "first"},
+		{"entity tag", "third", []string{`"abc"`}, http.StatusBadRequest, "first"},
+		{"several conditions", "fourth", []string{"*", `"abc"`}, http.StatusBadRequest, "first"},
+		{"no condition", "fifth", nil, http.StatusOK, "fifth"},
+	}
+	for _, step := range steps {
+		if status, body := send("PUT", step.value, step.conditions...); status != step.status {
+			t.Errorf("%s: got %d %s, want %d", step.name, status, body, step.status)
+		}
+		if _, body := send("GET", ""); !strings.Contains(body, `"value":"`+step.stored+`"`) {
+			t.Errorf("%s: stored %s, want %q", step.name, body, step.stored)
+		}
 	}
 }

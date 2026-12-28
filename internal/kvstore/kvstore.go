@@ -165,6 +165,33 @@ func (kv *KVStore) Put(key, value string) error {
 	return kv.putLocked(key, value)
 }
 
+// PutIfAbsent stores value only if key does not exist yet, as one atomic step.
+// If the key exists, it is left alone and its value is returned with created
+// set to false.
+func (kv *KVStore) PutIfAbsent(key, value string) (existing string, created bool, err error) {
+	if err := ValidateKey(key); err != nil {
+		return "", false, err
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	if err := kv.loadMemoryMap(); err != nil {
+		return "", false, err
+	}
+	kv.mapMu.RLock()
+	existing, exists := kv.memoryMap[key]
+	kv.mapMu.RUnlock()
+	if exists {
+		return existing, false, nil
+	}
+
+	if err := kv.putLocked(key, value); err != nil {
+		return "", false, err
+	}
+	return "", true, nil
+}
+
 // putLocked stores an already validated key. The caller must hold kv.mu.
 func (kv *KVStore) putLocked(key, value string) error {
 	// Use TAB-delimited format for legacy compatibility
