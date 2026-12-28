@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +41,7 @@ func main() {
 	}
 
 	command := args[0]
+	checkArguments(command, args)
 
 	// Handle daemon-specific commands first
 	switch command {
@@ -55,14 +58,19 @@ func main() {
 
 	// Auto-optimization: try daemon first unless forced local
 	if !*forceLocal && daemon.IsDaemonRunning() {
-		if err := executeThroughDaemon(command, args[1:]); err == nil {
+		err := executeThroughDaemon(command, args[1:])
+		if err == nil {
 			return
 		}
-		// If daemon execution fails, fall back to local execution
+		if errors.Is(err, daemon.ErrRejected) && changesData(command) {
+			log.Fatalf("Error: %v", err)
+		}
+		// The daemon does not know the command, cannot be reached, or does not
+		// have the key: it may have been started in another directory
 	}
 
 	// Create store with partition support
-	store := createStoreOrPartitioned(*format, *indexType, *partitions)
+	store := createStoreOrPartitioned(*format, *indexType, *partitions, changesData(command))
 
 	// Show partition info if using partitions
 	if *partitions > 1 {
@@ -71,10 +79,6 @@ func main() {
 
 	switch command {
 	case "put":
-		if len(args) != 3 {
-			fmt.Println("Usage: moz put <key> <value>")
-			os.Exit(1)
-		}
 		key, value := args[1], args[2]
 		if err := store.Put(key, value); err != nil {
 			log.Fatalf("Error putting key-value: %v", err)
@@ -98,10 +102,6 @@ func main() {
 		fmt.Printf("%s\n", value)
 
 	case "del", "delete":
-		if len(args) != 2 {
-			fmt.Println("Usage: moz del <key>")
-			os.Exit(1)
-		}
 		key := args[1]
 		if err := store.Delete(key); err != nil {
 			log.Fatalf("Error deleting key: %v", err)
@@ -185,15 +185,13 @@ func main() {
 			os.Exit(1)
 		}
 
-		var converter *kvstore.FormatConverter
+		converter := kvstore.NewFormatConverter("moz.log", "moz.bin")
 		if fromFormat == "text" && toFormat == "binary" {
-			converter = kvstore.NewFormatConverter("moz.log", "moz.bin")
-			if err := converter.TextToBinary(); err != nil {
+			if err := waitForLock(converter.TextToBinary); err != nil {
 				log.Fatalf("Error converting text to binary: %v", err)
 			}
 		} else if fromFormat == "binary" && toFormat == "text" {
-			converter = kvstore.NewFormatConverter("moz.log", "moz.bin")
-			if err := converter.BinaryToText(); err != nil {
+			if err := waitForLock(converter.BinaryToText); err != nil {
 				log.Fatalf("Error converting binary to text: %v", err)
 			}
 		} else {
@@ -397,6 +395,37 @@ func main() {
 		printUsage()
 		os.Exit(1)
 	}
+
+	closeStore(store)
+}
+
+// checkArguments exits if a command that changes the data file is incomplete.
+// That must come before opening the file, which can wait for it and repair it.
+func checkArguments(command string, args []string) {
+	switch command {
+	case "put":
+		if len(args) != 3 {
+			fmt.Println("Usage: moz put <key> <value>")
+			os.Exit(1)
+		}
+	case "del", "delete":
+		if len(args) != 2 {
+			fmt.Println("Usage: moz del <key>")
+			os.Exit(1)
+		}
+	}
+}
+
+// changesData reports whether a command writes to the store and so needs
+// openForWriting. The others get a read-only store, which also works while a
+// server uses the file. "convert" uses no store and locks its files itself.
+func changesData(command string) bool {
+	switch command {
+	case "put", "del", "delete", "compact":
+		return true
+	default:
+		return false
+	}
 }
 
 // executeThroughDaemon executes command through daemon for high performance
@@ -485,8 +514,7 @@ func handleDaemonCommands(args []string, format, indexType string) {
 			return
 		}
 
-		// Create store
-		store := createStore(format, indexType)
+		store := openForWriting(format, indexType)
 
 		// Create and start daemon
 		dm := daemon.NewDaemonManager(store)
@@ -517,6 +545,7 @@ func handleDaemonCommands(args []string, format, indexType string) {
 		if err := daemon.RemovePIDFile(); err != nil {
 			log.Printf("Warning: Failed to remove PID file: %v", err)
 		}
+		closeStore(store)
 		fmt.Println("✅ Daemon stopped")
 
 	case "stop":
@@ -607,10 +636,16 @@ func handleBatchCommand(args []string, format, indexType string, useDaemon bool)
 	}
 
 	// Local batch execution
-	store := createStore(format, indexType)
+	var store *kvstore.KVStore
+	if slices.ContainsFunc(operations, func(op batch.Operation) bool { return changesData(op.Type) }) {
+		store = openForWriting(format, indexType)
+	} else {
+		store = createStore(format, indexType)
+	}
 	executor := batch.NewBatchExecutor(store)
 
 	results := executor.Execute(operations)
+	closeStore(store)
 
 	// Display results
 	for i, result := range results {
@@ -657,7 +692,7 @@ func handlePoolCommands(args []string, format, indexType string) {
 			}
 		}
 
-		store := createStore(format, indexType)
+		store := openForWriting(format, indexType)
 		pool := pool.NewProcessPool(workerSize, queueSize, store)
 
 		if err := pool.Start(); err != nil {
@@ -677,6 +712,7 @@ func handlePoolCommands(args []string, format, indexType string) {
 		if err := pool.Stop(); err != nil {
 			log.Printf("Error stopping pool: %v", err)
 		}
+		closeStore(store)
 
 		fmt.Println("✅ Process pool stopped")
 
@@ -695,7 +731,8 @@ func handlePoolCommands(args []string, format, indexType string) {
 			}
 		}
 
-		store := createStore(format, indexType)
+		store := openForWriting(format, indexType)
+		defer closeStore(store)
 		pool := pool.NewProcessPool(workerSize, 1000, store)
 
 		if err := pool.Start(); err != nil {
@@ -742,8 +779,64 @@ func handlePoolCommands(args []string, format, indexType string) {
 	}
 }
 
-// createStore creates a KVStore with the specified configuration
+// lockTimeout is how long to wait for another process to release the data file.
+// It is meant for other moz commands, which are done in a moment, and not for a
+// server.
+const lockTimeout = 2 * time.Second
+
+// waitForLock calls open until it no longer fails because a file is in use, or
+// until lockTimeout is over.
+func waitForLock(open func() error) error {
+	deadline := time.Now().Add(lockTimeout)
+	for {
+		err := open()
+		if !errors.Is(err, kvstore.ErrInUse) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// createStore returns a store for commands that only read. It does not lock the
+// data file, so it must not write either.
 func createStore(format, indexType string) *kvstore.KVStore {
+	compactionConfig, storageConfig := storeConfig(format, indexType)
+	storageConfig.ReadOnly = true
+	return kvstore.NewWithConfig(compactionConfig, storageConfig)
+}
+
+// openForWriting opens the same store for commands that change it, or exits if
+// another process uses it. The caller must pass the store to closeStore.
+func openForWriting(format, indexType string) *kvstore.KVStore {
+	compactionConfig, storageConfig := storeConfig(format, indexType)
+	path, err := kvstore.DataFile(storageConfig)
+	if err != nil {
+		log.Fatalf("Error opening store: %v", err)
+	}
+	// The format only selects the file: the store writes text to both files. Open
+	// refuses a file that holds converted, really binary entries.
+	storageConfig.Format = "text"
+
+	var store *kvstore.KVStore
+	err = waitForLock(func() (err error) {
+		store, err = kvstore.Open(path, compactionConfig, storageConfig)
+		return err
+	})
+	if err != nil {
+		log.Fatalf("Error opening store: %v", err)
+	}
+	return store
+}
+
+// closeStore stores what is still buffered, and waits for a compaction that the
+// last write may have started.
+func closeStore(store StoreInterface) {
+	if err := store.Close(); err != nil {
+		log.Fatalf("Error closing store: %v", err)
+	}
+}
+
+func storeConfig(format, indexType string) (kvstore.CompactionConfig, kvstore.StorageConfig) {
 	storageConfig := kvstore.StorageConfig{
 		Format:     format,
 		TextFile:   "moz.log",
@@ -759,7 +852,7 @@ func createStore(format, indexType string) *kvstore.KVStore {
 		CompactionRatio: 0.5,
 	}
 
-	return kvstore.NewWithConfig(compactionConfig, storageConfig)
+	return compactionConfig, storageConfig
 }
 
 // StoreInterface defines the common interface for both regular and partitioned stores
@@ -769,6 +862,7 @@ type StoreInterface interface {
 	Delete(key string) error
 	List() ([]string, error)
 	Compact() error
+	Close() error
 }
 
 // ExtendedStoreInterface extends StoreInterface with additional methods
@@ -783,8 +877,11 @@ type ExtendedStoreInterface interface {
 	ValidateIndex() error
 }
 
-func createStoreOrPartitioned(format, indexType string, partitions int) StoreInterface {
+func createStoreOrPartitioned(format, indexType string, partitions int, forWriting bool) StoreInterface {
 	if partitions <= 1 {
+		if forWriting {
+			return openForWriting(format, indexType)
+		}
 		return createStore(format, indexType)
 	}
 
@@ -849,6 +946,10 @@ func printUsage() {
 	fmt.Println("フォーマット操作:")
 	fmt.Println("  moz convert <from> <to> - フォーマット変換 (text ↔ binary)")
 	fmt.Println("  moz validate <format>   - ファイル整合性検証")
+	fmt.Println("")
+	fmt.Println("同時に使うとき:")
+	fmt.Println("  moz-server や moz daemon、moz pool start が使用中のデータファイルには書き込めず、")
+	fmt.Println("  2 秒待ってからエラーになります。get や list などの読むだけのコマンドは使えます。")
 	fmt.Println("")
 	fmt.Println("Examples:")
 	fmt.Println("  moz daemon start                    # デーモン開始")

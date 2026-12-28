@@ -7,12 +7,7 @@ import (
 )
 
 func TestBinaryFormatIntegration(t *testing.T) {
-	// Clean up test files
-	defer func() {
-		os.Remove("test_binary.bin")
-		os.Remove("test_text.log")
-	}()
-
+	t.Chdir(t.TempDir())
 	t.Run("Binary Format Basic Operations", func(t *testing.T) {
 		// Skip: Binary format support in KVStore not yet implemented
 		// This test validates the binary file format itself, not KVStore integration

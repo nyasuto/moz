@@ -52,6 +52,10 @@ type StorageConfig struct {
 	// SyncWrites flushes each write to disk before reporting success. Entries
 	// are only safe across a crash if the store is also opened with Open.
 	SyncWrites bool
+
+	// ReadOnly makes every write fail with ErrReadOnly. Set it on stores made by
+	// NewWithConfig for files that another process may be using.
+	ReadOnly bool
 }
 
 type KVStore struct {
@@ -106,6 +110,20 @@ func New() *KVStore {
 // NewWithConfig returns a store in MOZ_DATA_DIR or the current directory. It
 // neither checks nor locks the file. Use Open where entries must not be lost.
 func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfig) *KVStore {
+	logFile, err := DataFile(storageConfig)
+	if err != nil {
+		panic(err.Error())
+	}
+	kv, err := newStore(logFile, compactionConfig, storageConfig)
+	if err != nil {
+		panic(err.Error())
+	}
+	return kv
+}
+
+// DataFile returns the path of the file that NewWithConfig uses. It creates the
+// directory if needed, so that the path can be passed to Open.
+func DataFile(storageConfig StorageConfig) (string, error) {
 	dataDir := DefaultDataDir
 	if envDir := os.Getenv("MOZ_DATA_DIR"); envDir != "" {
 		dataDir = envDir
@@ -114,22 +132,14 @@ func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfi
 	// Only create directory if it's not the current directory
 	if dataDir != "." {
 		if err := os.MkdirAll(dataDir, 0750); err != nil {
-			panic(fmt.Sprintf("Failed to create data directory: %v", err))
+			return "", fmt.Errorf("failed to create data directory: %w", err)
 		}
 	}
 
-	var logFile string
 	if storageConfig.Format == "binary" {
-		logFile = filepath.Join(dataDir, storageConfig.BinaryFile)
-	} else {
-		logFile = filepath.Join(dataDir, storageConfig.TextFile)
+		return filepath.Join(dataDir, storageConfig.BinaryFile), nil
 	}
-
-	kv, err := newStore(logFile, compactionConfig, storageConfig)
-	if err != nil {
-		panic(err.Error())
-	}
-	return kv
+	return filepath.Join(dataDir, storageConfig.TextFile), nil
 }
 
 // newStore builds a store on the given log file without touching the disk.

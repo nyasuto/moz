@@ -2,12 +2,17 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+// ErrRejected is wrapped by the errors that the daemon itself reports, as opposed
+// to failures to reach it. The daemon has handled such a command.
+var ErrRejected = errors.New("daemon error")
 
 // Client represents a daemon client
 type Client struct {
@@ -62,7 +67,7 @@ func (c *Client) ExecuteCommand(command string, args ...string) (interface{}, er
 
 	// Check response
 	if !resp.Success {
-		return nil, fmt.Errorf("daemon error: %s", resp.Error)
+		return nil, fmt.Errorf("%w: %s", ErrRejected, resp.Error)
 	}
 
 	return resp.Result, nil
