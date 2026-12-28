@@ -154,8 +154,7 @@ func newStore(logFile string, compactionConfig CompactionConfig, storageConfig S
 }
 
 func (kv *KVStore) Put(key, value string) error {
-	// Validate key format (legacy compatibility)
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateEntry(key, value); err != nil {
 		return err
 	}
 
@@ -169,7 +168,7 @@ func (kv *KVStore) Put(key, value string) error {
 // If the key exists, it is left alone and its value is returned with created
 // set to false.
 func (kv *KVStore) PutIfAbsent(key, value string) (existing string, created bool, err error) {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateEntry(key, value); err != nil {
 		return "", false, err
 	}
 

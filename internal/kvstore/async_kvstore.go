@@ -133,8 +133,8 @@ func (as *AsyncKVStore) AsyncPut(key, value string) *AsyncResult {
 		return result
 	}
 
-	// Validate key
-	if err := ValidateKey(key); err != nil {
+	// Validate before acknowledging: the later flush to the log cannot report errors
+	if err := ValidateEntry(key, value); err != nil {
 		result.Complete(0, err)
 		return result
 	}

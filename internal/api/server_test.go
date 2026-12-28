@@ -254,3 +254,24 @@ func TestPutIfNoneMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidEntryIsABadRequest(t *testing.T) {
+	server := newTestServer(t)
+	token := getAuthToken(t, server)
+
+	tests := []struct{ name, method, path, body string }{
+		{"newline in value", "PUT", "/api/v1/kv/order-1", `{"value":"a\nb"}`},
+		{"value too large", "PUT", "/api/v1/kv/order-1", `{"value":"` + strings.Repeat("x", 70000) + `"}`},
+		{"newline in new key", "PUT", "/api/v1/kv/a%0Ab", `{"value":"a"}`},
+		{"newline in deleted key", "DELETE", "/api/v1/kv/a%0Ab", ""},
+	}
+	for _, tt := range tests {
+		req, _ := http.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp := httptest.NewRecorder()
+		server.router.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "INVALID_ENTRY") {
+			t.Errorf("%s: got %d %s, want 400 INVALID_ENTRY", tt.name, resp.Code, resp.Body.String())
+		}
+	}
+}

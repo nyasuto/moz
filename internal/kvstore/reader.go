@@ -2,11 +2,16 @@ package kvstore
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 )
+
+// maxEntrySize is the longest line that the reader accepts, including the tab
+// and the newline.
+const maxEntrySize = 64 * 1024
 
 // LogEntry represents a single entry in the moz.log file
 type LogEntry struct {
@@ -89,8 +94,8 @@ func (lr *LogReader) ReadAllEntries() ([]LogEntry, error) {
 		defer lr.pools.PutBuffer(scanBuffer)
 
 		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < 64*1024 {
-			scanBuffer = make([]byte, 0, 64*1024) // 64KB scan buffer
+		if cap(scanBuffer) < maxEntrySize {
+			scanBuffer = make([]byte, 0, maxEntrySize) // 64KB scan buffer
 		}
 		scanner.Buffer(scanBuffer, cap(scanBuffer))
 	}
@@ -142,8 +147,8 @@ func (lr *LogReader) parseLogFile(reader io.Reader) (map[string]string, error) {
 		defer lr.pools.PutBuffer(scanBuffer)
 
 		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < 64*1024 {
-			scanBuffer = make([]byte, 0, 64*1024) // 64KB scan buffer
+		if cap(scanBuffer) < maxEntrySize {
+			scanBuffer = make([]byte, 0, maxEntrySize) // 64KB scan buffer
 		}
 		scanner.Buffer(scanBuffer, cap(scanBuffer))
 	}
@@ -259,10 +264,33 @@ func (lr *LogReader) parseLine(line string) (LogEntry, error) {
 	}
 }
 
-// ValidateKey checks if a key is valid (no tab characters)
+// ErrInvalidEntry is wrapped by the errors for keys and values that the log
+// format cannot hold.
+var ErrInvalidEntry = errors.New("invalid entry")
+
+// ValidateKey checks if a key is valid (no tab or newline characters)
 func ValidateKey(key string) error {
 	if strings.Contains(key, "\t") {
-		return fmt.Errorf("key cannot contain tab characters: %s", key)
+		return fmt.Errorf("%w: key cannot contain tab characters: %s", ErrInvalidEntry, key)
+	}
+	if strings.Contains(key, "\n") {
+		return fmt.Errorf("%w: key cannot contain newline characters: %q", ErrInvalidEntry, key)
+	}
+	return nil
+}
+
+// ValidateEntry checks if a key and value can be read back after being written.
+// Each entry is one line, so a newline would cut the value off, and a line
+// longer than the read buffer would make the whole file unreadable.
+func ValidateEntry(key, value string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if strings.Contains(value, "\n") {
+		return fmt.Errorf("%w: value cannot contain newline characters", ErrInvalidEntry)
+	}
+	if size := len(key) + len(value) + len("\t\n"); size > maxEntrySize {
+		return fmt.Errorf("%w: key and value are too large: %d bytes, limit %d", ErrInvalidEntry, size, maxEntrySize)
 	}
 	return nil
 }

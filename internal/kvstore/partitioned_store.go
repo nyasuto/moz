@@ -152,7 +152,7 @@ func (pks *PartitionedKVStore) getPartition(key string) *Partition {
 
 // Put stores a key-value pair with high performance
 func (pks *PartitionedKVStore) Put(key, value string) error {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateEntry(key, value); err != nil {
 		return err
 	}
 

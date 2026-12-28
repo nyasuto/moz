@@ -37,6 +37,10 @@ func (s *Server) putKey(c *gin.Context) {
 		s.errorResponse(c, http.StatusBadRequest, "INVALID_CONDITION", "If-None-Match only supports *")
 		return
 	}
+	if errors.Is(err, kvstore.ErrInvalidEntry) {
+		s.errorResponse(c, http.StatusBadRequest, "INVALID_ENTRY", err.Error())
+		return
+	}
 	if err != nil {
 		s.errorResponse(c, http.StatusInternalServerError, "PUT_FAILED", err.Error())
 		return
@@ -90,6 +94,10 @@ func (s *Server) deleteKey(c *gin.Context) {
 	err := s.store.Delete(key)
 	if errors.Is(err, kvstore.ErrKeyNotFound) {
 		s.errorResponse(c, http.StatusNotFound, "KEY_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, kvstore.ErrInvalidEntry) {
+		s.errorResponse(c, http.StatusBadRequest, "INVALID_ENTRY", err.Error())
 		return
 	}
 	if err != nil {
