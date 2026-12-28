@@ -254,6 +254,7 @@ func (w *WAL) flushWorker() {
 		select {
 		case <-w.stopCh:
 			// Final flush before shutdown
+			pendingEntries = w.takeBuffered(pendingEntries)
 			if len(pendingEntries) > 0 {
 				if err := w.flushEntries(pendingEntries); err != nil {
 					fmt.Printf("Warning: final flush failed during shutdown: %v\n", err)
@@ -276,6 +277,7 @@ func (w *WAL) flushWorker() {
 
 		case <-w.flushCh:
 			// Manual flush requested
+			pendingEntries = w.takeBuffered(pendingEntries)
 			if len(pendingEntries) > 0 {
 				if err := w.flushEntries(pendingEntries); err != nil {
 					w.errorCh <- err
@@ -296,6 +298,20 @@ func (w *WAL) flushWorker() {
 				}
 				pendingEntries = pendingEntries[:0]
 			}
+		}
+	}
+}
+
+// takeBuffered adds all entries that are waiting in the buffer to pending.
+// select picks at random between a waiting entry and a flush or stop request, so
+// without this an entry appended before the request could be left out.
+func (w *WAL) takeBuffered(pending []*WALEntry) []*WALEntry {
+	for {
+		select {
+		case entry := <-w.buffer:
+			pending = append(pending, entry)
+		default:
+			return pending
 		}
 	}
 }

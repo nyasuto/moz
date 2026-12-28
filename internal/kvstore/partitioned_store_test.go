@@ -1,6 +1,7 @@
 package kvstore
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -522,5 +523,25 @@ func TestPartitionedKVStore_Configuration(t *testing.T) {
 	}
 	if store.config.BatchSize != 50 {
 		t.Errorf("Expected BatchSize 50, got %d", store.config.BatchSize)
+	}
+}
+
+func TestPartitionedKVStore_DeletedKeyIsNotFound(t *testing.T) {
+	store, err := NewPartitionedKVStore(PartitionConfig{
+		NumPartitions: 1, DataDir: t.TempDir(), BatchSize: 10, FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.Put("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete("key"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("key"); !errors.Is(err, ErrKeyNotFound) {
+		t.Errorf("error = %v, want ErrKeyNotFound", err)
 	}
 }

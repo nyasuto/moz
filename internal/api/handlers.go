@@ -1,10 +1,13 @@
 package api
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nyasuto/moz/internal/kvstore"
 )
 
 func (s *Server) putKey(c *gin.Context) {
@@ -22,8 +25,28 @@ func (s *Server) putKey(c *gin.Context) {
 		return
 	}
 
-	if err := s.store.Put(key, req.Value); err != nil {
+	created := true
+	var err error
+	if condition := c.Request.Header.Values("If-None-Match"); len(condition) == 0 {
+		err = s.store.Put(key, req.Value)
+	} else if len(condition) == 1 && strings.TrimSpace(condition[0]) == "*" {
+		_, created, err = s.store.PutIfAbsent(key, req.Value)
+	} else {
+		// Entity tags are not supported. Overwriting here could lose data that
+		// the client meant to protect.
+		s.errorResponse(c, http.StatusBadRequest, "INVALID_CONDITION", "If-None-Match only supports *")
+		return
+	}
+	if errors.Is(err, kvstore.ErrInvalidEntry) {
+		s.errorResponse(c, http.StatusBadRequest, "INVALID_ENTRY", err.Error())
+		return
+	}
+	if err != nil {
 		s.errorResponse(c, http.StatusInternalServerError, "PUT_FAILED", err.Error())
+		return
+	}
+	if !created {
+		s.errorResponse(c, http.StatusPreconditionFailed, "KEY_EXISTS", "Key already exists: "+key)
 		return
 	}
 
@@ -44,8 +67,12 @@ func (s *Server) getKey(c *gin.Context) {
 	}
 
 	value, err := s.store.Get(key)
-	if err != nil {
+	if errors.Is(err, kvstore.ErrKeyNotFound) {
 		s.errorResponse(c, http.StatusNotFound, "KEY_NOT_FOUND", err.Error())
+		return
+	}
+	if err != nil {
+		s.errorResponse(c, http.StatusInternalServerError, "GET_FAILED", err.Error())
 		return
 	}
 
@@ -64,8 +91,17 @@ func (s *Server) deleteKey(c *gin.Context) {
 		return
 	}
 
-	if err := s.store.Delete(key); err != nil {
+	err := s.store.Delete(key)
+	if errors.Is(err, kvstore.ErrKeyNotFound) {
 		s.errorResponse(c, http.StatusNotFound, "KEY_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, kvstore.ErrInvalidEntry) {
+		s.errorResponse(c, http.StatusBadRequest, "INVALID_ENTRY", err.Error())
+		return
+	}
+	if err != nil {
+		s.errorResponse(c, http.StatusInternalServerError, "DELETE_FAILED", err.Error())
 		return
 	}
 

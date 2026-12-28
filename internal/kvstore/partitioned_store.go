@@ -152,7 +152,7 @@ func (pks *PartitionedKVStore) getPartition(key string) *Partition {
 
 // Put stores a key-value pair with high performance
 func (pks *PartitionedKVStore) Put(key, value string) error {
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateEntry(key, value); err != nil {
 		return err
 	}
 
@@ -193,7 +193,7 @@ func (pks *PartitionedKVStore) Get(key string) (string, error) {
 		if entry.Key == key {
 			if entry.Operation == "DELETE" {
 				partition.bufferMutex.Unlock()
-				return "", fmt.Errorf("key not found: %s", key)
+				return "", fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 			}
 			value := entry.Value
 			partition.bufferMutex.Unlock()

@@ -1,6 +1,8 @@
 package kvstore
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +23,10 @@ const (
 	DefaultCompactionRatio = 0.5         // Compact when deleted entries > 50%
 )
 
+// ErrKeyNotFound is wrapped by Get and Delete when the key does not exist, so
+// that callers can tell it from a storage failure.
+var ErrKeyNotFound = errors.New("key not found")
+
 // CompactionConfig holds auto-compaction settings
 type CompactionConfig struct {
 	Enabled         bool    // Enable auto-compaction
@@ -36,11 +42,17 @@ type StorageConfig struct {
 	BinaryFile string // Binary format log file
 	IndexType  string // "hash", "btree", or "none"
 	IndexFile  string // Index persistence file
+
+	// SyncWrites flushes each write to disk before reporting success. Entries
+	// are only safe across a crash if the store is also opened with Open.
+	SyncWrites bool
 }
 
 type KVStore struct {
 	dataDir   string
 	logFile   string
+	lock      *os.File // Held while a store made by Open is in use
+	dirSynced bool     // The log file's directory entry is on disk; guarded by mu
 	mu        sync.RWMutex
 	memoryMap map[string]string
 	isLoaded  bool
@@ -52,6 +64,7 @@ type KVStore struct {
 	lastCompaction   int64      // Unix timestamp
 	compactionMu     sync.Mutex // Prevents concurrent compactions
 	isCompacting     bool
+	background       sync.WaitGroup // Running auto-compactions
 
 	// Storage format fields
 	storageConfig StorageConfig
@@ -63,13 +76,18 @@ type KVStore struct {
 	memoryOptimizer *MemoryOptimizer
 }
 
-func New() *KVStore {
-	return NewWithConfig(CompactionConfig{
+// DefaultCompactionConfig returns the auto-compaction settings used by New.
+func DefaultCompactionConfig() CompactionConfig {
+	return CompactionConfig{
 		Enabled:         true,
 		MaxFileSize:     DefaultMaxFileSize,
 		MaxOperations:   DefaultMaxOperations,
 		CompactionRatio: DefaultCompactionRatio,
-	}, StorageConfig{
+	}
+}
+
+func New() *KVStore {
+	return NewWithConfig(DefaultCompactionConfig(), StorageConfig{
 		Format:     "text", // Default to text for compatibility
 		TextFile:   LogFileName,
 		BinaryFile: "moz.bin",
@@ -78,6 +96,8 @@ func New() *KVStore {
 	})
 }
 
+// NewWithConfig returns a store in MOZ_DATA_DIR or the current directory. It
+// neither checks nor locks the file. Use Open where entries must not be lost.
 func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfig) *KVStore {
 	dataDir := DefaultDataDir
 	if envDir := os.Getenv("MOZ_DATA_DIR"); envDir != "" {
@@ -98,6 +118,15 @@ func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfi
 		logFile = filepath.Join(dataDir, storageConfig.TextFile)
 	}
 
+	kv, err := newStore(logFile, compactionConfig, storageConfig)
+	if err != nil {
+		panic(err.Error())
+	}
+	return kv
+}
+
+// newStore builds a store on the given log file without touching the disk.
+func newStore(logFile string, compactionConfig CompactionConfig, storageConfig StorageConfig) (*KVStore, error) {
 	// Initialize index manager
 	var indexType index.IndexType
 	switch storageConfig.IndexType {
@@ -114,11 +143,11 @@ func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfi
 
 	indexManager, err := index.NewIndexManagerWithPool(indexType, memoryOptimizer.GetPools())
 	if err != nil {
-		panic(fmt.Sprintf("Failed to create index manager: %v", err))
+		return nil, fmt.Errorf("failed to create index manager: %w", err)
 	}
 
 	return &KVStore{
-		dataDir:          dataDir,
+		dataDir:          filepath.Dir(logFile),
 		logFile:          logFile,
 		memoryMap:        make(map[string]string),
 		isLoaded:         false,
@@ -129,33 +158,64 @@ func NewWithConfig(compactionConfig CompactionConfig, storageConfig StorageConfi
 		isCompacting:     false,
 		indexManager:     indexManager,
 		memoryOptimizer:  memoryOptimizer,
+	}, nil
+}
+
+// Close waits for a running auto-compaction to finish and lets other processes
+// open the file. The store must not be written to during or after the call.
+func (kv *KVStore) Close() error {
+	kv.background.Wait()
+	if kv.lock == nil {
+		return nil
 	}
+	return kv.lock.Close()
 }
 
 func (kv *KVStore) Put(key, value string) error {
-	// Validate key format (legacy compatibility)
-	if err := ValidateKey(key); err != nil {
+	if err := ValidateEntry(key, value); err != nil {
 		return err
 	}
 
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
-	file, err := os.OpenFile(kv.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		return fmt.Errorf("failed to open log file: %w", err)
-	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			// Log close error but don't override main error
-			fmt.Printf("Warning: failed to close file: %v\n", closeErr)
-		}
-	}()
+	return kv.putLocked(key, value)
+}
 
+// PutIfAbsent stores value only if key does not exist yet, as one atomic step.
+// If the key exists, it is left alone and its value is returned with created
+// set to false. It only sees writes made through this store; see Open.
+func (kv *KVStore) PutIfAbsent(key, value string) (existing string, created bool, err error) {
+	if err := ValidateEntry(key, value); err != nil {
+		return "", false, err
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	if err := kv.loadMemoryMap(); err != nil {
+		return "", false, err
+	}
+	kv.mapMu.RLock()
+	existing, exists := kv.memoryMap[key]
+	kv.mapMu.RUnlock()
+	if exists {
+		return existing, false, nil
+	}
+
+	if err := kv.putLocked(key, value); err != nil {
+		return "", false, err
+	}
+	return "", true, nil
+}
+
+// putLocked stores an already validated key. The caller must hold kv.mu.
+func (kv *KVStore) putLocked(key, value string) error {
 	// Use TAB-delimited format for legacy compatibility
 	logEntry := fmt.Sprintf("%s\t%s\n", key, value)
-	if _, err := file.WriteString(logEntry); err != nil {
-		return fmt.Errorf("failed to write to log: %w", err)
+	offset, err := kv.appendEntry(logEntry)
+	if err != nil {
+		return err
 	}
 
 	// Update memory map after successful write
@@ -165,10 +225,6 @@ func (kv *KVStore) Put(key, value string) error {
 
 	// Update index if enabled
 	if kv.indexManager.IsEnabled() {
-		// Get file offset for the entry (approximate)
-		fileInfo, _ := file.Stat()
-		offset := fileInfo.Size() - int64(len(logEntry))
-
 		indexEntry := index.IndexEntry{
 			Key:       key,
 			Offset:    offset,
@@ -209,7 +265,7 @@ func (kv *KVStore) Get(key string) (string, error) {
 
 	value, exists := data[key]
 	if !exists {
-		return "", fmt.Errorf("key not found: %s", key)
+		return "", fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 	}
 
 	return value, nil
@@ -230,28 +286,17 @@ func (kv *KVStore) Delete(key string) error {
 	}
 
 	if _, exists := data[key]; !exists {
-		return fmt.Errorf("key not found: %s", key)
+		return fmt.Errorf("%w: %s", ErrKeyNotFound, key)
 	}
-
-	file, err := os.OpenFile(kv.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		return fmt.Errorf("failed to open log file: %w", err)
-	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			// Log close error but don't override main error
-			fmt.Printf("Warning: failed to close file: %v\n", closeErr)
-		}
-	}()
 
 	// Use TAB-delimited format with __DELETED__ marker for legacy compatibility
-	logEntry := fmt.Sprintf("%s\t__DELETED__\n", key)
-	if _, err := file.WriteString(logEntry); err != nil {
-		return fmt.Errorf("failed to write to log: %w", err)
+	logEntry := fmt.Sprintf("%s\t%s\n", key, deletionMarker)
+	if _, err := kv.appendEntry(logEntry); err != nil {
+		return err
 	}
 
 	// Update memory map after successful write
-	if err := kv.updateMemoryMap(key, "__DELETED__"); err != nil {
+	if err := kv.updateMemoryMap(key, deletionMarker); err != nil {
 		return fmt.Errorf("failed to update memory map: %w", err)
 	}
 
@@ -297,44 +342,26 @@ func (kv *KVStore) Compact() error {
 		return err
 	}
 
-	tempFile := kv.logFile + ".tmp"
-	file, err := os.Create(tempFile) // #nosec G304 - safe controlled temp file creation
-	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
-	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			// Log close error but don't override main error
-			fmt.Printf("Warning: failed to close temp file: %v\n", closeErr)
-		}
-	}()
-
 	keys := make([]string, 0, len(data))
 	for key := range data {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 
+	var entries bytes.Buffer
 	for _, key := range keys {
 		// Use TAB-delimited format for legacy compatibility
-		logEntry := fmt.Sprintf("%s\t%s\n", key, data[key])
-		if _, err := file.WriteString(logEntry); err != nil {
-			_ = os.Remove(tempFile) // Best effort cleanup
-			return fmt.Errorf("failed to write to temp file: %w", err)
-		}
+		fmt.Fprintf(&entries, "%s\t%s\n", key, data[key])
 	}
 
-	if err := os.Rename(tempFile, kv.logFile); err != nil {
-		_ = os.Remove(tempFile) // Best effort cleanup
-		return fmt.Errorf("failed to replace log file: %w", err)
-	}
+	replaceErr := kv.replaceLogFile(entries.Bytes())
 
 	// Reload memory map after compaction
 	kv.mapMu.Lock()
 	kv.isLoaded = false
 	kv.mapMu.Unlock()
 
-	return nil
+	return replaceErr
 }
 
 // loadMemoryMap loads the current state from disk into memory
@@ -390,7 +417,7 @@ func (kv *KVStore) updateMemoryMap(key, value string) error {
 	kv.mapMu.Lock()
 	defer kv.mapMu.Unlock()
 
-	if value == "__DELETED__" {
+	if IsDeleted(value) {
 		delete(kv.memoryMap, key)
 	} else {
 		kv.memoryMap[key] = value
@@ -462,8 +489,11 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 			kv.isCompacting = true
 			kv.compactionMu.Unlock()
 
+			// Read under kv.mu, which the caller holds and the goroutine does not
+			operationCount := kv.operationCount
+
 			// Perform compaction asynchronously to avoid deadlock
-			go func() {
+			kv.background.Go(func() {
 				defer func() {
 					kv.compactionMu.Lock()
 					kv.isCompacting = false
@@ -471,11 +501,11 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 				}()
 
 				fmt.Printf("🗜️ Auto-compaction triggered (ops: %d, ratio: %.2f)\n",
-					kv.operationCount, kv.getCurrentDeletedRatio())
+					operationCount, kv.getCurrentDeletedRatio())
 				if err := kv.performCompactionAsync(); err != nil {
 					fmt.Printf("Warning: auto-compaction failed: %v\n", err)
 				}
-			}()
+			})
 		} else {
 			kv.compactionMu.Unlock()
 		}
@@ -503,7 +533,7 @@ func (kv *KVStore) calculateDeletedRatio() (float64, error) {
 
 	deletedCount := 0
 	for _, entry := range entries {
-		if entry.Value == "__DELETED__" {
+		if IsDeleted(entry.Value) {
 			deletedCount++
 		}
 	}

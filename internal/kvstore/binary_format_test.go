@@ -2,6 +2,8 @@ package kvstore
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -234,6 +236,32 @@ func BenchmarkBinaryEntry_Verify(b *testing.B) {
 		err := entry.Verify()
 		if err != nil {
 			b.Fatalf("Verify failed: %v", err)
+		}
+	}
+}
+
+func TestTextToBinaryReadsWhatTheStoreReads(t *testing.T) {
+	dir := t.TempDir()
+	textFile, binaryFile := filepath.Join(dir, "in.log"), filepath.Join(dir, "out.bin")
+	if err := os.WriteFile(textFile, []byte("a\tx\ty\nPUT b 1\nDEL c\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewFormatConverter(textFile, binaryFile).TextToBinary(); err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := os.Open(binaryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for _, want := range []string{"a\tx\ty", "b\t1", "c\t__DELETED__"} {
+		entry, err := ReadBinaryEntry(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := BinaryEntryToText(entry); got != want {
+			t.Errorf("entry = %q, want %q", got, want)
 		}
 	}
 }

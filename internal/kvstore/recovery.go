@@ -1,6 +1,7 @@
 package kvstore
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -168,7 +169,7 @@ func (rm *RecoveryManager) applyWALEntry(entry *WALEntry) error {
 		} else {
 			if err := rm.baseStore.Delete(key); err != nil {
 				// Deletion of non-existent key is OK
-				if err.Error() != fmt.Sprintf("key not found: %s", key) {
+				if !errors.Is(err, ErrKeyNotFound) {
 					return fmt.Errorf("failed to apply DELETE to base store: %w", err)
 				}
 			}

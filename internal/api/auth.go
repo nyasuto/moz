@@ -2,10 +2,12 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -13,16 +15,22 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const (
-	// DefaultJWTSecret - SECURITY WARNING: Change this in production!
-	// Use environment variable JWT_SECRET for production deployments
-	DefaultJWTSecret = "moz-secret-key-change-in-production" // #nosec G101
-	TokenExpiration  = 24 * time.Hour
-)
+const TokenExpiration = 24 * time.Hour
+
+// AuthConfig holds the credentials that the server accepts. A username with a
+// password, an API key, or both must be set.
+type AuthConfig struct {
+	Username  string
+	Password  string
+	APIKey    string
+	JWTSecret string // Random for each start if empty
+}
 
 type AuthManager struct {
 	jwtSecret []byte
-	apiKeys   map[string]bool
+	username  string
+	password  string
+	apiKeys   map[[sha256.Size]byte]bool // Hashed, so that lookup time reveals nothing about a key
 }
 
 type Claims struct {
@@ -40,16 +48,33 @@ type LoginResponse struct {
 	ExpiresAt string `json:"expires_at"`
 }
 
-func NewAuthManager() *AuthManager {
-	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		secret = DefaultJWTSecret
+// NewAuthManager checks the credentials and prepares them for use.
+func NewAuthManager(config AuthConfig) (*AuthManager, error) {
+	if (config.Username == "") != (config.Password == "") {
+		return nil, errors.New("username and password must be set together")
+	}
+	if config.Username == "" && config.APIKey == "" {
+		return nil, errors.New("no credentials configured")
 	}
 
-	return &AuthManager{
-		jwtSecret: []byte(secret),
-		apiKeys:   make(map[string]bool),
+	secret := []byte(config.JWTSecret)
+	if len(secret) == 0 {
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return nil, fmt.Errorf("failed to generate JWT secret: %w", err)
+		}
 	}
+
+	am := &AuthManager{
+		jwtSecret: secret,
+		username:  config.Username,
+		password:  config.Password,
+		apiKeys:   make(map[[sha256.Size]byte]bool),
+	}
+	if config.APIKey != "" {
+		am.AddAPIKey(config.APIKey)
+	}
+	return am, nil
 }
 
 func (am *AuthManager) GenerateAPIKey() string {
@@ -62,7 +87,26 @@ func (am *AuthManager) GenerateAPIKey() string {
 }
 
 func (am *AuthManager) AddAPIKey(key string) {
-	am.apiKeys[key] = true
+	am.apiKeys[sha256.Sum256([]byte(key))] = true
+}
+
+func (am *AuthManager) validAPIKey(key string) bool {
+	return am.apiKeys[sha256.Sum256([]byte(key))]
+}
+
+func (am *AuthManager) validPassword(username, password string) bool {
+	if am.username == "" {
+		return false // Only API keys are configured
+	}
+	sameUsername := constantTimeEqual(username, am.username)
+	samePassword := constantTimeEqual(password, am.password)
+	return sameUsername && samePassword
+}
+
+// constantTimeEqual compares hashes, so that not even the length leaks.
+func constantTimeEqual(a, b string) bool {
+	hashA, hashB := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(hashA[:], hashB[:]) == 1
 }
 
 func (am *AuthManager) GenerateJWT(username string) (string, time.Time, error) {
@@ -133,7 +177,7 @@ func (s *Server) AuthMiddleware() gin.HandlerFunc {
 		// Check for API Key
 		if strings.HasPrefix(authHeader, "ApiKey ") {
 			apiKey := strings.TrimPrefix(authHeader, "ApiKey ")
-			if !s.auth.apiKeys[apiKey] {
+			if !s.auth.validAPIKey(apiKey) {
 				s.errorResponse(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid API key")
 				c.Abort()
 				return
@@ -155,14 +199,12 @@ func (s *Server) login(c *gin.Context) {
 		return
 	}
 
-	// Simple username/password validation (in production, use proper authentication)
 	if req.Username == "" || req.Password == "" {
 		s.errorResponse(c, http.StatusBadRequest, "INVALID_CREDENTIALS", "Username and password required")
 		return
 	}
 
-	// Demo credentials (replace with real authentication)
-	if req.Username != "admin" || req.Password != "password" {
+	if !s.auth.validPassword(req.Username, req.Password) {
 		s.errorResponse(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid username or password")
 		return
 	}

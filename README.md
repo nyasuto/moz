@@ -204,9 +204,9 @@ make go-run ARGS="range a z"
 
 ### **REST API サーバー（Web連携）**
 ```bash
-# サーバービルド・起動
+# サーバービルド・お試し起動（公開されている admin / password でログインできる。本番では使わない）
 make go-build
-./bin/moz-server --port 8080
+./bin/moz-server --demo
 
 # 認証トークン取得
 curl -X POST http://localhost:8080/api/v1/login \
@@ -223,6 +223,13 @@ curl -X PUT http://localhost:8080/api/v1/kv/user123 \
 curl -X GET http://localhost:8080/api/v1/kv/user123 \
   -H "Authorization: Bearer $TOKEN"
 
+# まだないキーのときだけ書き込む（すでにあれば 412 を返し、値は変えない）
+curl -X PUT http://localhost:8080/api/v1/kv/user123 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "If-None-Match: *" \
+  -d '{"value":"apple"}'
+
 # ヘルスチェック（認証不要）
 curl http://localhost:8080/api/v1/health
 
@@ -230,6 +237,55 @@ curl http://localhost:8080/api/v1/health
 curl -X GET http://localhost:8080/api/v1/stats \
   -H "Authorization: Bearer $TOKEN"
 ```
+
+#### 常駐させるときの設定
+
+```bash
+openssl rand -hex 32 > /etc/moz/api-key && chmod 600 /etc/moz/api-key
+
+MOZ_API_KEY_FILE=/etc/moz/api-key \
+  ./bin/moz-server --addr 127.0.0.1:8080 --data /srv/moz/data.log
+
+curl http://127.0.0.1:8080/api/v1/kv/user123 \
+  -H "Authorization: ApiKey $(cat /etc/moz/api-key)"
+```
+
+| オプション | 既定値 | 説明 |
+|---|---|---|
+| `--addr` | `127.0.0.1:8080` | 待ち受けるアドレス。ほかのマシンから使うときだけ `:8080` のように開く |
+| `--port` | なし | `127.0.0.1` で待ち受けるポート。`--addr` とは併用できない |
+| `--data` | `moz.log` | データファイル。フォルダは先に作っておく。`MOZ_DATA_DIR` があれば、既定値はそのフォルダの `moz.log` |
+| `--sync` | `always` | `always` は書き込みがディスクに届いてから成功を返す。`none` は OS に任せるので速いが、停電で直前の書き込みが消えることがある |
+| `--demo` | 無効 | `admin` / `password` でのログインを許可する（お試し用） |
+
+| 環境変数 | 説明 |
+|---|---|
+| `MOZ_USERNAME`、`MOZ_PASSWORD` | ログインに使う利用者名とパスワード |
+| `MOZ_API_KEY` | 期限のない API キー。`Authorization: ApiKey <キー>` で送る |
+| `JWT_SECRET` | トークンの署名鍵。未設定なら起動ごとに乱数で作るので、再起動すると発行済みのトークンは使えなくなる |
+
+1 件を 1 行のテキストとして保存するため、次のキーと値は、同じ形で読み戻せないので `400` で断ります。値の改行や空白は、JSON などに変換すれば保存できます。
+
+- 改行を含むキーと値、タブを含むキー
+- 空の値、空白で始まるキー、空白で終わる値
+- 削除の目印に使う `__DELETED__` という値
+- 合わせて約 64 KB を超えるキーと値
+
+空のキーと、`/` を含むキー（`%2F` と書いた場合も）は、URL で表せないので `404` になります。
+
+データファイルを使えるのは、同時に 1 つのサーバーだけです。2 つ目は起動しません（Linux、macOS、BSD。`データファイル名.lock` で確かめます）。`moz` コマンドとシェル版はこれを確かめないので、サーバーの稼働中に同じファイルへ使わないでください。書いた内容がサーバーから見えず、ファイルの整理のときに消えます。
+
+サーバーは、起動時にデータファイルを調べます。
+
+- moz のデータに見えない行があると、ファイルを変えずに起動をやめ、行番号を表示します。以前の版で改行を含む値を保存したファイルも、これに当たります。写しを取ってから、その行を直すか消してください。
+- 書き込みの途中で止まった最後の行は、`データファイル名.incomplete` へ移します。成功を返していない書き込みなので、内容を確かめて不要なら消して構いません。
+- 以前の版やシェル版が書いた空の値の行は、これまでどおり読み飛ばします。同じキーに前の値があれば、それが残ります。
+
+データファイルのフォルダには、`データファイル名` に `.lock`、`.incomplete`、`.tmp` を付けたファイルを作ります。サーバーを動かす利用者が、このフォルダに書き込めるようにしてください。
+
+`JWT_SECRET` を固定しているときは、パスワードを変えても、発行済みのトークンが最長 24 時間使えます。すぐに無効にするには `JWT_SECRET` も変えてください。
+
+どの環境変数も、名前に `_FILE` を付けるとファイルから読みます。ログイン情報が何もないと、サーバーは起動しません。
 
 ### **シェル版（レガシー）**
 ```bash

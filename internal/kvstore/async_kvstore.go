@@ -1,6 +1,7 @@
 package kvstore
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -133,8 +134,8 @@ func (as *AsyncKVStore) AsyncPut(key, value string) *AsyncResult {
 		return result
 	}
 
-	// Validate key
-	if err := ValidateKey(key); err != nil {
+	// Validate before acknowledging: the later flush to the log cannot report errors
+	if err := ValidateEntry(key, value); err != nil {
 		result.Complete(0, err)
 		return result
 	}
@@ -159,6 +160,12 @@ func (as *AsyncKVStore) AsyncPut(key, value string) *AsyncResult {
 	}()
 
 	return result
+}
+
+// PutIfAbsent always fails. The embedded KVStore's version would not see writes
+// that are still waiting to be flushed, and could overwrite them.
+func (as *AsyncKVStore) PutIfAbsent(string, string) (existing string, created bool, err error) {
+	return "", false, errors.New("PutIfAbsent is not supported by AsyncKVStore")
 }
 
 // AsyncDelete performs an asynchronous delete operation

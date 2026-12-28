@@ -2,11 +2,19 @@ package kvstore
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 )
+
+// MaxEntrySize is the longest line in bytes that the reader accepts, including
+// the tab and the newline. The limit on request bodies in internal/api follows it.
+const MaxEntrySize = 64 * 1024
+
+// deletionMarker is the value that marks a key as deleted.
+const deletionMarker = "__DELETED__"
 
 // LogEntry represents a single entry in the moz.log file
 type LogEntry struct {
@@ -89,17 +97,14 @@ func (lr *LogReader) ReadAllEntries() ([]LogEntry, error) {
 		defer lr.pools.PutBuffer(scanBuffer)
 
 		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < 64*1024 {
-			scanBuffer = make([]byte, 0, 64*1024) // 64KB scan buffer
+		if cap(scanBuffer) < MaxEntrySize {
+			scanBuffer = make([]byte, 0, MaxEntrySize) // 64KB scan buffer
 		}
 		scanner.Buffer(scanBuffer, cap(scanBuffer))
 	}
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
+		line := scanner.Text()
 
 		// Use memory pool for log entries if available
 		var entry LogEntry
@@ -142,26 +147,21 @@ func (lr *LogReader) parseLogFile(reader io.Reader) (map[string]string, error) {
 		defer lr.pools.PutBuffer(scanBuffer)
 
 		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < 64*1024 {
-			scanBuffer = make([]byte, 0, 64*1024) // 64KB scan buffer
+		if cap(scanBuffer) < MaxEntrySize {
+			scanBuffer = make([]byte, 0, MaxEntrySize) // 64KB scan buffer
 		}
 		scanner.Buffer(scanBuffer, cap(scanBuffer))
 	}
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-
-		entry, err := lr.parseLine(line)
+		entry, err := lr.parseLine(scanner.Text())
 		if err != nil {
-			// Skip invalid lines instead of failing
+			// Skip empty and invalid lines instead of failing
 			continue
 		}
 
 		// Handle deletion marker
-		if entry.Value == "__DELETED__" {
+		if IsDeleted(entry.Value) {
 			delete(data, entry.Key)
 		} else {
 			data[entry.Key] = entry.Value
@@ -177,48 +177,29 @@ func (lr *LogReader) parseLogFile(reader io.Reader) (map[string]string, error) {
 
 // parseLineToPooledEntry parses a single line into a pooled LogEntry
 func (lr *LogReader) parseLineToPooledEntry(line string, entry *LogEntry) (*LogEntry, error) {
-	// Try TAB-delimited format first (legacy compatibility)
-	if strings.Contains(line, "\t") {
-		parts := strings.SplitN(line, "\t", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid TAB-delimited format: %s", line)
-		}
-		entry.Key = parts[0]
-		entry.Value = parts[1]
-		return entry, nil
+	parsed, err := parseEntry(line)
+	if err != nil {
+		return nil, err
 	}
-
-	// Try space-delimited format (PUT key value or DEL key)
-	parts := strings.SplitN(line, " ", 3)
-	if len(parts) < 2 {
-		return nil, fmt.Errorf("invalid line format: %s", line)
-	}
-
-	operation := parts[0]
-	key := parts[1]
-
-	switch operation {
-	case "PUT":
-		if len(parts) != 3 {
-			return nil, fmt.Errorf("invalid PUT format: %s", line)
-		}
-		entry.Key = key
-		entry.Value = parts[2]
-		return entry, nil
-	case "DEL":
-		entry.Key = key
-		entry.Value = "__DELETED__"
-		return entry, nil
-	default:
-		return nil, fmt.Errorf("unknown operation: %s", operation)
-	}
+	*entry = parsed
+	return entry, nil
 }
 
 // parseLine parses a single line from the log file
-// Supports both formats:
+func (lr *LogReader) parseLine(line string) (LogEntry, error) {
+	return parseEntry(line)
+}
+
+// parseEntry is the only definition of what a line of the log file means.
+// ValidateEntry uses it too, so that what it accepts is what is read. So does
+// Open: rejecting more lines here can keep a store with existing data from
+// opening.
+// White space around the line is ignored. Supports both formats:
 // - TAB-delimited: key\tvalue (legacy format)
 // - Space-delimited: PUT key value or DEL key (new format)
-func (lr *LogReader) parseLine(line string) (LogEntry, error) {
+func parseEntry(line string) (LogEntry, error) {
+	line = strings.TrimSpace(line)
+
 	// Try TAB-delimited format first (legacy compatibility)
 	if strings.Contains(line, "\t") {
 		parts := strings.SplitN(line, "\t", 2)
@@ -239,6 +220,9 @@ func (lr *LogReader) parseLine(line string) (LogEntry, error) {
 
 	operation := parts[0]
 	key := parts[1]
+	if key == "" {
+		return LogEntry{}, fmt.Errorf("missing key: %s", line) // Compaction could not write it back
+	}
 
 	switch operation {
 	case "PUT":
@@ -252,22 +236,58 @@ func (lr *LogReader) parseLine(line string) (LogEntry, error) {
 	case "DEL":
 		return LogEntry{
 			Key:   key,
-			Value: "__DELETED__",
+			Value: deletionMarker,
 		}, nil
 	default:
 		return LogEntry{}, fmt.Errorf("unknown operation: %s", operation)
 	}
 }
 
-// ValidateKey checks if a key is valid (no tab characters)
+// ErrInvalidEntry is wrapped by the errors for keys and values that the log
+// format cannot hold.
+var ErrInvalidEntry = errors.New("invalid entry")
+
+// ValidateKey checks if a key can be used in a deletion entry. That is not enough
+// for writing it with a value; use ValidateEntry there.
 func ValidateKey(key string) error {
 	if strings.Contains(key, "\t") {
-		return fmt.Errorf("key cannot contain tab characters: %s", key)
+		return fmt.Errorf("%w: key cannot contain tab characters: %s", ErrInvalidEntry, key)
+	}
+	if strings.Contains(key, "\n") {
+		return fmt.Errorf("%w: key cannot contain newline characters: %q", ErrInvalidEntry, key)
+	}
+	return validateSize(key, deletionMarker)
+}
+
+// ValidateEntry checks if a key and value can be read back after being written.
+// Every function that writes entries must call it before it reports success.
+func ValidateEntry(key, value string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if strings.Contains(value, "\n") {
+		return fmt.Errorf("%w: value cannot contain newline characters", ErrInvalidEntry)
+	}
+	if err := validateSize(key, value); err != nil {
+		return err
+	}
+	if entry, err := parseEntry(key + "\t" + value); err != nil || entry != (LogEntry{Key: key, Value: value}) || IsDeleted(value) {
+		return fmt.Errorf("%w: key cannot be empty or start with white space; value cannot be empty, end with white space or be %s",
+			ErrInvalidEntry, deletionMarker)
+	}
+	return nil
+}
+
+// validateSize checks the length of the entry's line. A line longer than the
+// read buffer would make the whole file unreadable.
+func validateSize(key, value string) error {
+	if size := len(key) + len(value) + len("\t\n"); size > MaxEntrySize {
+		return fmt.Errorf("%w: key and value are too large: %d bytes, limit %d", ErrInvalidEntry, size, MaxEntrySize)
 	}
 	return nil
 }
 
 // IsDeleted checks if a value represents a deletion marker
 func IsDeleted(value string) bool {
-	return value == "__DELETED__"
+	return value == deletionMarker
 }

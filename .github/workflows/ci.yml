@@ -69,6 +69,7 @@ jobs:
           go-version-input: 'stable'
           go-package: './...'
           repo-checkout: false
+          cache: false  # 上の setup-go が復元済み。二重に展開すると tar が失敗する
 
   performance-tests:
     name: 📊 性能テスト
@@ -110,6 +111,37 @@ jobs:
           name: performance-results
           path: benchmark_results/
           retention-days: 30
+
+  go-tests:
+    name: 🧪 Goテスト
+    runs-on: ubuntu-latest
+    needs: quality-checks
+
+    steps:
+      - name: 📥 チェックアウト
+        uses: actions/checkout@v7
+
+      - name: 🐹 Go言語セットアップ
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            go.mod
+
+      - name: 🔧 strace のインストール（fsync を失敗させるテストで使う）
+        run: sudo apt-get update && sudo apt-get install -y strace
+
+      - name: 🧪 単体テストとサーバーの起動テスト
+        env:
+          MOZ_TEST_REQUIRE_STRACE: 1 # strace がなければ、飛ばさずに失敗させる
+        run: go test -count=1 ./...
+
+      - name: 🌐 REST APIテスト（起動したサーバーに curl で接続）
+        run: |
+          make test-api
+          make test-api-full
 
   integration-tests:
     name: 🔄 統合テスト
@@ -264,6 +296,8 @@ jobs:
     steps:
       - name: 📥 チェックアウト
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}  # 既定ではマージコミットを見てしまう
         
       - name: 🔍 ブランチ名チェック
         run: |
@@ -291,7 +325,7 @@ jobs:
           commit_message=$(git log -1 --pretty=format:"%s")
           echo "コミットメッセージ: $commit_message"
           
-          if ! echo "$commit_message" | grep -E "^(feat|fix|docs|style|refactor|test|chore|ci):"; then
+          if ! echo "$commit_message" | grep -E "^(feat|fix|docs|style|refactor|perf|test|chore|ci)(\([^)]+\))?!?: "; then
             echo "⚠️ コミットメッセージがConventional Commits形式に従っていません"
             echo "📋 推奨形式: type: description"
             echo "例: feat: 新機能を追加"
@@ -302,7 +336,7 @@ jobs:
   results-summary:
     name: 📊 CI結果サマリー
     runs-on: ubuntu-latest
-    needs: [quality-checks, performance-tests, integration-tests, makefile-targets, security-scan]
+    needs: [quality-checks, go-tests, performance-tests, integration-tests, makefile-targets, security-scan]
     if: always()
     
     steps:
@@ -313,6 +347,7 @@ jobs:
           echo "| チェック項目 | 結果 |"
           echo "|-------------|------|"
           echo "| 🔍 品質チェック | ${{ needs.quality-checks.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
+          echo "| 🧪 Goテスト | ${{ needs.go-tests.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
           echo "| 📊 性能テスト | ${{ needs.performance-tests.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
           echo "| 🔄 統合テスト | ${{ needs.integration-tests.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
           echo "| 🔨 Makefileテスト | ${{ needs.makefile-targets.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
@@ -320,6 +355,7 @@ jobs:
           echo ""
           
           if [[ "${{ needs.quality-checks.result }}" == "success" && 
+                "${{ needs.go-tests.result }}" == "success" && 
                 "${{ needs.performance-tests.result }}" == "success" && 
                 "${{ needs.integration-tests.result }}" == "success" && 
                 "${{ needs.makefile-targets.result }}" == "success" && 
