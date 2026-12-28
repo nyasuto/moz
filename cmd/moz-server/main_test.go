@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -115,15 +116,21 @@ func TestListensOnLoopbackUnlessTold(t *testing.T) {
 	tests := []struct {
 		name string
 		args []string
-		want string
+		want func(net.IP) bool
 	}{
-		{"port only", []string{"-port", "0"}, "http://127.0.0.1:"},
-		{"all interfaces", []string{"-addr", "0.0.0.0:0"}, "http://0.0.0.0:"},
+		{"port only", []string{"-port", "0"}, net.IP.IsLoopback},
+		// Shown as 0.0.0.0 or [::], depending on whether the machine has IPv6
+		{"all interfaces", []string{"-addr", ":0"}, net.IP.IsUnspecified},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if url, _ := startServer(t, t.TempDir(), env, tt.args...); !strings.HasPrefix(url, tt.want) {
-				t.Errorf("listening on %s, want %s", url, tt.want)
+			url, _ := startServer(t, t.TempDir(), env, tt.args...)
+			host, _, err := net.SplitHostPort(strings.TrimPrefix(url, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tt.want(net.ParseIP(host)) {
+				t.Errorf("listening on %s", host)
 			}
 		})
 	}
