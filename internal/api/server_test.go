@@ -21,6 +21,7 @@ func newTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
+	t.Cleanup(func() { _ = server.store.Close() }) // A compaction must not outlive the directory
 	return server
 }
 

@@ -59,6 +59,7 @@ type KVStore struct {
 	lastCompaction   int64      // Unix timestamp
 	compactionMu     sync.Mutex // Prevents concurrent compactions
 	isCompacting     bool
+	background       sync.WaitGroup // Running auto-compactions
 
 	// Storage format fields
 	storageConfig StorageConfig
@@ -151,6 +152,13 @@ func newStore(logFile string, compactionConfig CompactionConfig, storageConfig S
 		indexManager:     indexManager,
 		memoryOptimizer:  memoryOptimizer,
 	}, nil
+}
+
+// Close waits for a running auto-compaction to finish. The store must not be
+// written to during or after the call.
+func (kv *KVStore) Close() error {
+	kv.background.Wait()
+	return nil
 }
 
 func (kv *KVStore) Put(key, value string) error {
@@ -475,7 +483,7 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 			operationCount := kv.operationCount
 
 			// Perform compaction asynchronously to avoid deadlock
-			go func() {
+			kv.background.Go(func() {
 				defer func() {
 					kv.compactionMu.Lock()
 					kv.isCompacting = false
@@ -487,7 +495,7 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 				if err := kv.performCompactionAsync(); err != nil {
 					fmt.Printf("Warning: auto-compaction failed: %v\n", err)
 				}
-			}()
+			})
 		} else {
 			kv.compactionMu.Unlock()
 		}

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestPutIfAbsent(t *testing.T) {
@@ -73,18 +72,8 @@ func TestPutIfAbsentHasOneWinner(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Let a running compaction finish before the directory is removed
-	store.mu.Lock()
-	store.compactionConfig.Enabled = false
-	store.mu.Unlock()
-	for {
-		store.compactionMu.Lock()
-		busy := store.isCompacting
-		store.compactionMu.Unlock()
-		if !busy {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	for order, won := range winners {
