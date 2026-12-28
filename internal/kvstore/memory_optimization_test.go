@@ -92,7 +92,7 @@ func TestMemoryLeakDetection(t *testing.T) {
 			var memStats runtime.MemStats
 			runtime.ReadMemStats(&memStats)
 			currentHeapInuse := memStats.HeapInuse
-			growth := float64(currentHeapInuse-baseHeapInuse) / float64(baseHeapInuse)
+			growth := (float64(currentHeapInuse) - float64(baseHeapInuse)) / float64(baseHeapInuse)
 
 			t.Logf("Cycle %d: heap in use: %d bytes, growth: %.2f%%",
 				cycle, currentHeapInuse, growth*100)
@@ -109,7 +109,7 @@ func TestMemoryLeakDetection(t *testing.T) {
 	var finalMemStats runtime.MemStats
 	runtime.ReadMemStats(&finalMemStats)
 	finalHeapInuse := finalMemStats.HeapInuse
-	finalGrowth := float64(finalHeapInuse-baseHeapInuse) / float64(baseHeapInuse)
+	finalGrowth := (float64(finalHeapInuse) - float64(baseHeapInuse)) / float64(baseHeapInuse)
 
 	t.Logf("Final heap in use: %d bytes, total growth: %.2f%%", finalHeapInuse, finalGrowth*100)
 

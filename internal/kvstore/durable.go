@@ -98,7 +98,8 @@ func Open(path string, compactionConfig CompactionConfig, storageConfig StorageC
 func resolveDataFile(path string) (string, error) {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
-		if _, err := os.Lstat(path); err == nil {
+		// Anything but a link has just been created by another process
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("data file is a link to a missing file: %s", path)
 		}
 		if _, err := os.Stat(filepath.Dir(path)); err != nil {
