@@ -25,7 +25,7 @@ func main() {
 	var help = flag.Bool("help", false, "Show help message")
 	var useDaemon = flag.Bool("daemon", false, "Use daemon mode for high performance")
 	var forceLocal = flag.Bool("local", false, "Force local execution (bypass daemon)")
-	var partitions = flag.Int("partitions", 1, "Number of partitions for parallel writes (1-16)")
+	var partitions = flag.Int("partitions", 1, "Number of files to spread the keys over (1-16); always use the same number")
 	flag.Parse()
 
 	// Handle help flag
@@ -56,8 +56,9 @@ func main() {
 		return
 	}
 
-	// Auto-optimization: try daemon first unless forced local
-	if !*forceLocal && daemon.IsDaemonRunning() {
+	// Auto-optimization: try daemon first unless forced local. The daemon does not
+	// know partitions, and would use moz.log instead.
+	if !*forceLocal && *partitions <= 1 && daemon.IsDaemonRunning() {
 		err := executeThroughDaemon(command, args[1:])
 		if err == nil {
 			return
@@ -80,7 +81,7 @@ func main() {
 	switch command {
 	case "put":
 		key, value := args[1], args[2]
-		if err := errors.Join(store.Put(key, value), flushStore(store)); err != nil {
+		if err := store.Put(key, value); err != nil {
 			log.Fatalf("Error putting key-value: %v", err)
 		}
 		if *partitions > 1 {
@@ -103,7 +104,7 @@ func main() {
 
 	case "del", "delete":
 		key := args[1]
-		if err := errors.Join(store.Delete(key), flushStore(store)); err != nil {
+		if err := store.Delete(key); err != nil {
 			log.Fatalf("Error deleting key: %v", err)
 		}
 		fmt.Printf("✅ Deleted: %s\n", key)
@@ -828,15 +829,6 @@ func openForWriting(format, indexType string) *kvstore.KVStore {
 	return store
 }
 
-// flushStore stores what a partitioned store has only buffered, so that success is
-// not reported before that.
-func flushStore(store StoreInterface) error {
-	if partitioned, ok := store.(*kvstore.PartitionedKVStore); ok {
-		return partitioned.FlushAll()
-	}
-	return nil
-}
-
 // closeStore stores what is still buffered, and waits for a compaction that the
 // last write may have started.
 func closeStore(store StoreInterface) {
@@ -902,6 +894,7 @@ func createStoreOrPartitioned(format, indexType string, partitions int, forWriti
 
 	config := kvstore.DefaultPartitionConfig()
 	config.NumPartitions = partitions
+	config.BatchSize = 1 // Do not report success for what is only buffered
 	config.ReadOnly = !forWriting
 
 	var store *kvstore.PartitionedKVStore
@@ -924,6 +917,7 @@ func printUsage() {
 	fmt.Println("  --index <hash|btree|none> - インデックス方式指定 (default: none)")
 	fmt.Println("  --daemon                - デーモンモード使用（高性能）")
 	fmt.Println("  --local                 - ローカル実行強制（デーモンバイパス）")
+	fmt.Println("  --partitions <1-16>     - 複数のファイルに分けて保存（毎回同じ数を指定、default: 1）")
 	fmt.Println("  --help                  - ヘルプメッセージ表示")
 	fmt.Println("")
 	fmt.Println("基本操作:")

@@ -122,6 +122,49 @@ func TestPartitionedStore_ConcurrentFlushesKeepOrder(t *testing.T) {
 	wantValues(t, config, want)
 }
 
+// Whoever reads during a flush must not find an entry in neither place.
+func TestPartitionedStore_EntriesStayInBufferDuringFlush(t *testing.T) {
+	config := PartitionConfig{NumPartitions: 1, DataDir: t.TempDir(), BatchSize: 100, FlushInterval: time.Hour}
+	store := openPartitioned(t, config)
+	if err := store.Put("a", "1"); err != nil {
+		t.Fatal(err)
+	}
+	partition := store.partitions[0]
+	opened := partition.lastFlush
+
+	partition.store.mu.Lock() // Stops the flush at its first write
+	flushed := make(chan error, 1)
+	go func() { flushed <- store.FlushAll() }()
+	started, buffered := false, 0
+	for deadline := time.Now().Add(10 * time.Second); !started && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		partition.bufferMutex.Lock()
+		started, buffered = partition.lastFlush != opened, len(partition.batchBuffer)
+		partition.bufferMutex.Unlock()
+	}
+	partition.store.mu.Unlock()
+
+	if !started || buffered != 1 {
+		t.Errorf("flush started = %v with %d entries in the buffer, want 1", started, buffered)
+	}
+	if err := errors.Join(<-flushed, store.Close()); err != nil {
+		t.Fatal(err)
+	}
+	wantValues(t, config, map[string]string{"a": "1"})
+}
+
+func TestPartitionedStore_ReadOnly(t *testing.T) {
+	config := PartitionConfig{NumPartitions: 1, DataDir: t.TempDir(), BatchSize: 100, FlushInterval: time.Hour, ReadOnly: true}
+	store := openPartitioned(t, config)
+	for name, err := range map[string]error{"Put": store.Put("a", "1"), "Delete": store.Delete("a")} {
+		if !errors.Is(err, ErrReadOnly) {
+			t.Errorf("%s = %v, want ErrReadOnly", name, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestPartitionedStore_LocksItsFiles(t *testing.T) {
 	config := PartitionConfig{NumPartitions: 2, DataDir: t.TempDir(), BatchSize: 1, FlushInterval: time.Hour}
 	store := openPartitioned(t, config)
@@ -137,6 +180,18 @@ func TestPartitionedStore_LocksItsFiles(t *testing.T) {
 	wantValues(t, reading, map[string]string{"a": "1"})
 
 	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A store that cannot open its last partition must let go of the others
+	last, err := Open(filepath.Join(config.DataDir, "partition_1", "moz_p1.log"), DefaultCompactionConfig(), StorageConfig{Format: "text"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPartitionedKVStore(config); !errors.Is(err, ErrInUse) {
+		t.Errorf("store with a partition in use: %v, want ErrInUse", err)
+	}
+	if err := last.Close(); err != nil {
 		t.Fatal(err)
 	}
 	wantValues(t, config, map[string]string{"a": "1"})

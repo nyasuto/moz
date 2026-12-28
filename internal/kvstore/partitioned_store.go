@@ -39,9 +39,14 @@ func DefaultPartitionConfig() PartitionConfig {
 
 // Partition represents a single partition
 type Partition struct {
-	id          int
-	store       *KVStore
+	id    int
+	store *KVStore
+
+	// batchBuffer holds the entries to write, oldest first. Entries are only
+	// added at the end and never changed, and only flushPartition removes them:
+	// it writes them without holding bufferMutex.
 	batchBuffer []*BatchEntry
+
 	bufferMutex sync.Mutex // Guards batchBuffer and lastFlush
 	flushMutex  sync.Mutex // Held during a flush; taken before bufferMutex
 	lastFlush   time.Time
@@ -73,8 +78,12 @@ type PartitionedKVStore struct {
 
 // NewPartitionedKVStore opens the partitions in config.DataDir, creating them if
 // needed. Like Open, it fails with ErrInUse if another process has them open,
-// unless config.ReadOnly is set. The caller must Close the store: Put and Delete
-// only buffer, and Close reports whether the last entries were stored.
+// unless config.ReadOnly is set.
+//
+// Put and Delete only buffer until config.BatchSize entries have come together or
+// config.FlushInterval has passed, so entries are stored for certain only once
+// FlushAll or Close succeeds. With a BatchSize of 1, Put and Delete store the
+// entry before they return.
 func NewPartitionedKVStore(config PartitionConfig) (*PartitionedKVStore, error) {
 	if config.NumPartitions < 1 || config.NumPartitions > 16 {
 		return nil, fmt.Errorf("invalid partition count: %d (must be 1-16)", config.NumPartitions)
@@ -165,8 +174,13 @@ func (pks *PartitionedKVStore) getPartition(key string) *Partition {
 	return pks.partitions[partitionID]
 }
 
-// Put stores a key-value pair with high performance
+// Put buffers a key-value pair, and writes the buffer when it is full. An error
+// from writing can be about an earlier entry, and does not take this one back: it
+// stays in the buffer and is written with the next flush that succeeds.
 func (pks *PartitionedKVStore) Put(key, value string) error {
+	if pks.config.ReadOnly {
+		return ErrReadOnly
+	}
 	if err := ValidateEntry(key, value); err != nil {
 		return err
 	}
@@ -221,8 +235,12 @@ func (pks *PartitionedKVStore) Get(key string) (string, error) {
 	return partition.store.Get(key)
 }
 
-// Delete removes a key
+// Delete buffers the removal of a key, which need not exist. Errors mean the same
+// as for Put.
 func (pks *PartitionedKVStore) Delete(key string) error {
+	if pks.config.ReadOnly {
+		return ErrReadOnly
+	}
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
@@ -363,7 +381,9 @@ func (pks *PartitionedKVStore) backgroundFlush() {
 	}
 }
 
-// Close gracefully shuts down the partitioned store
+// Close stores what is still buffered and closes the partitions. It closes them
+// even if it fails, which loses the entries that could not be stored; to be able
+// to try again, call FlushAll first. The store must not be used after Close.
 func (pks *PartitionedKVStore) Close() error {
 	// Stop background flush
 	if pks.flushTicker != nil {
