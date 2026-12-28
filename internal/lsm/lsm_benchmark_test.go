@@ -10,7 +10,8 @@ import (
 )
 
 // TestLSMPerformanceImprovement runs the same workload on both stores and reports
-// the times. It does not check them, because they depend on the machine's load.
+// the times. It does not check them: they depend on the machine's load, and
+// KVStore is no longer slow enough for LSM-Tree to win by a fixed margin.
 func TestLSMPerformanceImprovement(t *testing.T) {
 	numOperations := 1000
 

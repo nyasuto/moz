@@ -114,77 +114,6 @@ func (lr *LogReader) readState() (*logState, error) {
 	return lr.parseLogFile(file)
 }
 
-// ReadAllEntries reads all entries from the log file as a slice
-// Useful for debugging and testing
-func (lr *LogReader) ReadAllEntries() ([]LogEntry, error) {
-	file, err := os.Open(lr.filename)
-	if os.IsNotExist(err) {
-		return []LogEntry{}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to open log file: %w", err)
-	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			// Log close error but don't override main error
-			fmt.Printf("Warning: failed to close file: %v\n", closeErr)
-		}
-	}()
-
-	// Pre-allocate slice with estimated capacity
-	fileInfo, _ := file.Stat()
-	estimatedEntries := int(fileInfo.Size() / 50) // Estimate ~50 bytes per entry
-	if estimatedEntries < 100 {
-		estimatedEntries = 100
-	}
-
-	entries := make([]LogEntry, 0, estimatedEntries)
-	scanner := bufio.NewScanner(file)
-
-	// Use memory pool for scan buffer optimization
-	if lr.pools != nil {
-		scanBuffer := lr.pools.GetBuffer()
-		defer lr.pools.PutBuffer(scanBuffer)
-
-		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < MaxEntrySize {
-			scanBuffer = make([]byte, 0, MaxEntrySize) // 64KB scan buffer
-		}
-		scanner.Buffer(scanBuffer, cap(scanBuffer))
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		// Use memory pool for log entries if available
-		var entry LogEntry
-		if lr.pools != nil {
-			pooledEntry := lr.pools.GetLogEntry()
-			entryResult, err := lr.parseLineToPooledEntry(line, pooledEntry)
-			if err != nil {
-				lr.pools.PutLogEntry(pooledEntry)
-				continue
-			}
-			entry = *entryResult
-			lr.pools.PutLogEntry(pooledEntry)
-		} else {
-			entryResult, err := lr.parseLine(line)
-			if err != nil {
-				continue
-			}
-			entry = entryResult
-		}
-
-		entries = append(entries, entry)
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading log file: %w", err)
-	}
-
-	return entries, nil
-}
-
 // parseLogFile parses the log file and builds the current state
 func (lr *LogReader) parseLogFile(reader io.Reader) (*logState, error) {
 	// Pre-allocate map with estimated capacity
@@ -218,16 +147,6 @@ func (lr *LogReader) parseLogFile(reader io.Reader) (*logState, error) {
 	}
 
 	return state, nil
-}
-
-// parseLineToPooledEntry parses a single line into a pooled LogEntry
-func (lr *LogReader) parseLineToPooledEntry(line string, entry *LogEntry) (*LogEntry, error) {
-	parsed, err := parseEntry(line)
-	if err != nil {
-		return nil, err
-	}
-	*entry = parsed
-	return entry, nil
 }
 
 // parseLine parses a single line from the log file

@@ -9,6 +9,7 @@ import (
 
 // TestMemoryPoolIntegration tests the memory pool integration
 func TestMemoryPoolIntegration(t *testing.T) {
+	t.Setenv("MOZ_DATA_DIR", t.TempDir())
 	store := New()
 
 	// Test that memory optimizer is enabled
@@ -26,15 +27,14 @@ func TestMemoryPoolIntegration(t *testing.T) {
 		}
 	}
 
-	if _, err := NewLogReaderWithPools(store.logFile, store.memoryOptimizer.GetPools()).ReadAllEntries(); err != nil {
-		t.Fatalf("Failed to read entries: %v", err)
+	// The pools are used for reading the file, which a new store does once
+	store = New()
+	if _, err := store.Get("test-key-0"); err != nil {
+		t.Fatalf("Failed to get key: %v", err)
 	}
 
 	// Check that pool statistics are being tracked
 	finalStats := store.GetMemoryStats()
-	if finalStats.PoolStats.LogEntryGets == 0 {
-		t.Error("Expected LogEntry pool usage but got 0 gets")
-	}
 	if finalStats.PoolStats.BufferGets == 0 {
 		t.Error("Expected Buffer pool usage but got 0 gets")
 	}
@@ -96,7 +96,7 @@ func TestMemoryLeakDetection(t *testing.T) {
 			var memStats runtime.MemStats
 			runtime.ReadMemStats(&memStats)
 			currentHeapInuse := memStats.HeapInuse
-			growth := float64(currentHeapInuse-baseHeapInuse) / float64(baseHeapInuse)
+			growth := (float64(currentHeapInuse) - float64(baseHeapInuse)) / float64(baseHeapInuse)
 
 			t.Logf("Cycle %d: heap in use: %d bytes, growth: %.2f%%",
 				cycle, currentHeapInuse, growth*100)
@@ -113,7 +113,7 @@ func TestMemoryLeakDetection(t *testing.T) {
 	var finalMemStats runtime.MemStats
 	runtime.ReadMemStats(&finalMemStats)
 	finalHeapInuse := finalMemStats.HeapInuse
-	finalGrowth := float64(finalHeapInuse-baseHeapInuse) / float64(baseHeapInuse)
+	finalGrowth := (float64(finalHeapInuse) - float64(baseHeapInuse)) / float64(baseHeapInuse)
 
 	t.Logf("Final heap in use: %d bytes, total growth: %.2f%%", finalHeapInuse, finalGrowth*100)
 
@@ -243,8 +243,6 @@ func TestDetailedMemoryStats(t *testing.T) {
 	// Verify pool stats have expected structure
 	if poolStats, ok := detailedStats["pool_stats"].(map[string]interface{}); ok {
 		expectedKeys := []string{
-			"log_entry_gets",
-			"log_entry_puts",
 			"buffer_gets",
 			"buffer_puts",
 			"total_allocations",

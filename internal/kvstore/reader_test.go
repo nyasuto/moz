@@ -126,33 +126,6 @@ func TestLogReader_ReadAll_NonExistentFile(t *testing.T) {
 	}
 }
 
-func TestLogReader_ReadAllEntries(t *testing.T) {
-	tempDir := t.TempDir()
-	testFile := filepath.Join(tempDir, "test.log")
-
-	content := "name\tAlice\ncity\tTokyo\nname\tBob\n"
-	err := os.WriteFile(testFile, []byte(content), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
-	}
-
-	reader := NewLogReader(testFile)
-	entries, err := reader.ReadAllEntries()
-	if err != nil {
-		t.Fatalf("ReadAllEntries failed: %v", err)
-	}
-
-	expected := []LogEntry{
-		{Key: "name", Value: "Alice"},
-		{Key: "city", Value: "Tokyo"},
-		{Key: "name", Value: "Bob"},
-	}
-
-	if !reflect.DeepEqual(entries, expected) {
-		t.Errorf("Expected %v, got %v", expected, entries)
-	}
-}
-
 func TestLogReader_parseLine_TABFormat(t *testing.T) {
 	reader := NewLogReader("")
 

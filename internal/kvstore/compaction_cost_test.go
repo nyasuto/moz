@@ -1,17 +1,14 @@
 package kvstore
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 )
-
-// neverByCount leaves only the triggers by file size and deletion ratio.
-func neverByCount(maxFileSize int64) CompactionConfig {
-	return CompactionConfig{Enabled: true, MaxFileSize: maxFileSize, MaxOperations: 1 << 30, CompactionRatio: DefaultCompactionRatio}
-}
 
 func openCompactingStore(t *testing.T, config CompactionConfig) *KVStore {
 	t.Helper()
@@ -30,21 +27,50 @@ func mustPut(t *testing.T, store *KVStore, key, value string) {
 	}
 }
 
-func TestAutoCompaction_BySize(t *testing.T) {
+func TestAutoCompaction(t *testing.T) {
+	const never = 1 << 30
+	bySize := CompactionConfig{Enabled: true, MaxFileSize: 1000, MaxOperations: never, CompactionRatio: 0.5}
+	byCount := CompactionConfig{Enabled: true, MaxFileSize: never, MaxOperations: 50, CompactionRatio: 0.5}
+	byRatio := CompactionConfig{Enabled: true, MaxFileSize: never, MaxOperations: never, CompactionRatio: 0.5}
+
+	newKeys := func(t *testing.T, store *KVStore) {
+		for i := range 100 {
+			mustPut(t, store, fmt.Sprintf("key-%d", i), strings.Repeat("v", 50))
+		}
+	}
+	sameKey := func(t *testing.T, store *KVStore) {
+		for range 100 {
+			mustPut(t, store, "same", strings.Repeat("v", 50))
+		}
+	}
+	deleteKeys := func(count int) func(t *testing.T, store *KVStore) {
+		return func(t *testing.T, store *KVStore) {
+			newKeys(t, store)
+			for i := range count {
+				if err := store.Delete(fmt.Sprintf("key-%d", i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+
 	tests := []struct {
-		name string
-		key  func(i int) string
-		want bool
+		name   string
+		config CompactionConfig
+		write  func(t *testing.T, store *KVStore)
+		want   bool
 	}{
-		{"live entries alone exceed the limit", func(i int) string { return fmt.Sprintf("key-%d", i) }, false},
-		{"file is mostly overwritten entries", func(int) string { return "same" }, true},
+		{"size, only live entries", bySize, newKeys, false},
+		{"size, mostly overwritten entries", bySize, sameKey, true},
+		{"count, only live entries", byCount, newKeys, false},
+		{"count, mostly overwritten entries", byCount, sameKey, true},
+		{"ratio, less than half are deletions", byRatio, deleteKeys(99), false},
+		{"ratio, half are deletions", byRatio, deleteKeys(100), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := openCompactingStore(t, neverByCount(1000))
-			for i := range 100 {
-				mustPut(t, store, tt.key(i), strings.Repeat("v", 50))
-			}
+			store := openCompactingStore(t, tt.config)
+			tt.write(t, store)
 			store.background.Wait()
 
 			stats, err := store.GetCompactionStats()
@@ -55,6 +81,34 @@ func TestAutoCompaction_BySize(t *testing.T) {
 				t.Errorf("compacted = %v, want %v (file size %d)", got, tt.want, stats.FileSize)
 			}
 		})
+	}
+}
+
+func TestAutoCompaction_FailureIsNotRetriedOnEveryWrite(t *testing.T) {
+	store := openCompactingStore(t, CompactionConfig{Enabled: true, MaxFileSize: DefaultMaxFileSize, MaxOperations: 1, CompactionRatio: 0})
+	attempts, broken := 0, true
+	hookSync(t, func(*os.File) error { // Without SyncWrites, only compaction syncs
+		attempts++
+		if broken {
+			return errors.New("disk error")
+		}
+		return nil
+	}, syncDir)
+	write := func(count int) {
+		for range count {
+			mustPut(t, store, "a", "1")
+			store.background.Wait()
+		}
+	}
+
+	write(100)
+	if attempts != 1 {
+		t.Errorf("%d attempts in 100 writes, want 1", attempts)
+	}
+	broken = false
+	write(DefaultMaxOperations)
+	if store.lastCompaction == 0 {
+		t.Error("compaction was never tried again")
 	}
 }
 
@@ -106,7 +160,7 @@ func TestLogState_MatchesFile(t *testing.T) {
 
 // Reading or writing one entry must not go through all the others.
 func TestSingleEntryCost_IndependentOfStoreSize(t *testing.T) {
-	store := openCompactingStore(t, neverByCount(DefaultMaxFileSize))
+	store := openCompactingStore(t, DefaultCompactionConfig())
 	const entries = 5000
 	for i := range entries {
 		mustPut(t, store, fmt.Sprintf("key-%d", i), "value")

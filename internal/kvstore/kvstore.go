@@ -17,14 +17,15 @@ const (
 	DefaultDataDir = "." // Current directory for shell compatibility
 	LogFileName    = "moz.log"
 
-	// Auto-compaction thresholds
+	// Auto-compaction thresholds; see CompactionConfig
 	DefaultMaxFileSize     = 1024 * 1024 // 1MB
-	DefaultMaxOperations   = 1000        // Max operations before compaction
-	DefaultCompactionRatio = 0.5         // Compact when deleted entries > 50%
+	DefaultMaxOperations   = 1000
+	DefaultCompactionRatio = 0.5 // Compact when deleted entries > 50%
 
-	// A file over MaxFileSize is compacted once it is this many times larger
-	// than compaction would make it. Without this, every write would compact a
-	// store whose live entries alone exceed MaxFileSize.
+	// Compaction rewrites the whole store, so MaxFileSize and MaxOperations only
+	// trigger it when the file is this many times larger than it would become.
+	// That keeps the average cost of a write independent of the store's size, and
+	// a store whose live entries exceed MaxFileSize from compacting on every write.
 	minShrinkFactor = 2
 )
 
@@ -35,9 +36,9 @@ var ErrKeyNotFound = errors.New("key not found")
 // CompactionConfig holds auto-compaction settings
 type CompactionConfig struct {
 	Enabled         bool    // Enable auto-compaction
-	MaxFileSize     int64   // Min file size for compaction by size (bytes); see minShrinkFactor
-	MaxOperations   int     // Max operations before compaction
-	CompactionRatio float64 // Compact when deleted ratio exceeds this
+	MaxFileSize     int64   // Compact a file of this size (bytes) if it would shrink by half
+	MaxOperations   int     // Compact after this many operations if the file would shrink by half
+	CompactionRatio float64 // Compact when this share of the entries are deletions
 }
 
 // StorageConfig holds storage format settings
@@ -66,6 +67,7 @@ type KVStore struct {
 	// Auto-compaction fields
 	compactionConfig CompactionConfig
 	operationCount   int
+	retryCompaction  int        // operationCount at which to try again after a failure
 	lastCompaction   int64      // Unix timestamp
 	compactionMu     sync.Mutex // Prevents concurrent compactions
 	isCompacting     bool
@@ -462,18 +464,19 @@ func (kv *KVStore) shouldTriggerCompaction() bool {
 		return false
 	}
 
-	// Check operation count threshold
-	if kv.operationCount >= kv.compactionConfig.MaxOperations {
-		return true
+	// A failed attempt costs as much as a successful one, so do not repeat it on
+	// every write
+	if kv.operationCount < kv.retryCompaction {
+		return false
 	}
 
 	kv.mapMu.RLock()
 	liveBytes, deletedRatio := kv.state.liveBytes, kv.state.deletedRatio()
 	kv.mapMu.RUnlock()
 
-	// Check file size threshold
-	if fileInfo, err := os.Stat(kv.logFile); err == nil {
-		if size := fileInfo.Size(); size >= kv.compactionConfig.MaxFileSize && size >= minShrinkFactor*liveBytes {
+	// Check operation count and file size thresholds
+	if fileInfo, err := os.Stat(kv.logFile); err == nil && fileInfo.Size() >= minShrinkFactor*liveBytes {
+		if kv.operationCount >= kv.compactionConfig.MaxOperations || fileInfo.Size() >= kv.compactionConfig.MaxFileSize {
 			return true
 		}
 	}
@@ -523,12 +526,16 @@ func (kv *KVStore) triggerAutoCompactionIfNeeded() {
 func (kv *KVStore) performCompactionAsync() error {
 	// Use the existing Compact method which is already thread-safe
 	if err := kv.Compact(); err != nil {
+		kv.mu.Lock()
+		kv.retryCompaction = kv.operationCount + DefaultMaxOperations
+		kv.mu.Unlock()
 		return err
 	}
 
 	// Reset operation counter and update last compaction time
 	kv.mu.Lock()
 	kv.operationCount = 0
+	kv.retryCompaction = 0
 	kv.lastCompaction = getCurrentTimestamp()
 	kv.mu.Unlock()
 
@@ -573,7 +580,7 @@ func (kv *KVStore) GetCompactionStats() (CompactionStats, error) {
 		LastCompaction:   kv.lastCompaction,
 		DeletedRatio:     ratio,
 		FileSize:         fileSize,
-		NextCompactionAt: kv.compactionConfig.MaxOperations - kv.operationCount,
+		NextCompactionAt: max(0, kv.compactionConfig.MaxOperations-kv.operationCount),
 	}, nil
 }
 
@@ -636,8 +643,6 @@ func (kv *KVStore) GetDetailedMemoryStats() map[string]interface{} {
 
 	// Pool statistics
 	stats["pool_stats"] = map[string]interface{}{
-		"log_entry_gets":      poolStats.LogEntryGets,
-		"log_entry_puts":      poolStats.LogEntryPuts,
 		"buffer_gets":         poolStats.BufferGets,
 		"buffer_puts":         poolStats.BufferPuts,
 		"index_entry_gets":    poolStats.IndexEntryGets,
@@ -649,7 +654,6 @@ func (kv *KVStore) GetDetailedMemoryStats() map[string]interface{} {
 
 	// Efficiency metrics
 	stats["efficiency"] = map[string]interface{}{
-		"log_entry_efficiency":   efficiency.LogEntryEfficiency,
 		"buffer_efficiency":      efficiency.BufferEfficiency,
 		"index_entry_efficiency": efficiency.IndexEntryEfficiency,
 		"overall_efficiency":     efficiency.OverallEfficiency,
