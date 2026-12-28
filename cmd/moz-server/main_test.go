@@ -110,6 +110,25 @@ func TestDataSurvivesKillAndRestart(t *testing.T) {
 	}
 }
 
+func TestListensOnLoopbackUnlessTold(t *testing.T) {
+	env := []string{"MOZ_API_KEY=shop-key"}
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"port only", []string{"-port", "0"}, "http://127.0.0.1:"},
+		{"all interfaces", []string{"-addr", "0.0.0.0:0"}, "http://0.0.0.0:"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if url, _ := startServer(t, t.TempDir(), env, tt.args...); !strings.HasPrefix(url, tt.want) {
+				t.Errorf("listening on %s, want %s", url, tt.want)
+			}
+		})
+	}
+}
+
 func TestServerRefusesToStart(t *testing.T) {
 	tests := []struct {
 		name string

@@ -111,6 +111,32 @@ jobs:
           path: benchmark_results/
           retention-days: 30
 
+  go-tests:
+    name: 🧪 Goテスト
+    runs-on: ubuntu-latest
+    needs: quality-checks
+
+    steps:
+      - name: 📥 チェックアウト
+        uses: actions/checkout@v7
+
+      - name: 🐹 Go言語セットアップ
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            go.mod
+
+      - name: 🧪 単体テストとサーバーの起動テスト
+        run: go test -count=1 ./...
+
+      - name: 🌐 REST APIテスト（起動したサーバーに curl で接続）
+        run: |
+          make test-api
+          make test-api-full
+
   integration-tests:
     name: 🔄 統合テスト
     runs-on: ubuntu-latest
@@ -302,7 +328,7 @@ jobs:
   results-summary:
     name: 📊 CI結果サマリー
     runs-on: ubuntu-latest
-    needs: [quality-checks, performance-tests, integration-tests, makefile-targets, security-scan]
+    needs: [quality-checks, go-tests, performance-tests, integration-tests, makefile-targets, security-scan]
     if: always()
     
     steps:
@@ -313,6 +339,7 @@ jobs:
           echo "| チェック項目 | 結果 |"
           echo "|-------------|------|"
           echo "| 🔍 品質チェック | ${{ needs.quality-checks.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
+          echo "| 🧪 Goテスト | ${{ needs.go-tests.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
           echo "| 📊 性能テスト | ${{ needs.performance-tests.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
           echo "| 🔄 統合テスト | ${{ needs.integration-tests.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
           echo "| 🔨 Makefileテスト | ${{ needs.makefile-targets.result == 'success' && '✅ 成功' || '❌ 失敗' }} |"
@@ -320,6 +347,7 @@ jobs:
           echo ""
           
           if [[ "${{ needs.quality-checks.result }}" == "success" && 
+                "${{ needs.go-tests.result }}" == "success" && 
                 "${{ needs.performance-tests.result }}" == "success" && 
                 "${{ needs.integration-tests.result }}" == "success" && 
                 "${{ needs.makefile-targets.result }}" == "success" && 

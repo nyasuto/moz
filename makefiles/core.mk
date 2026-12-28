@@ -29,8 +29,6 @@ test-cov: go-test-cov test
 
 # PR準備チェック (CI互換)
 pr-ready: quality
-	@echo "🧪 基本テスト実行中..."
-	@go test -timeout=30s ./... 2>/dev/null || echo "⚠️ テストエラー (継続)"
 	@echo "🚀 PR準備完了！"
 	@echo "💡 Note: 包括的テストはCI/CDで実行されます"
 	@echo "📝 次のステップ:"
