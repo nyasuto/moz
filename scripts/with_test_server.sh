@@ -1,10 +1,12 @@
 #!/bin/bash
-# 空のデータで moz-server を起動し、その接続先を SERVER_PORT に入れて引数のコマンドを実行する。
+# moz-server をビルドして空のデータで起動し、その接続先を SERVER_PORT に入れて引数のコマンドを実行する。
 # 使い方: scripts/with_test_server.sh ./scripts/simple_api_test.sh
 #
 # ポートは OS に選ばせ、サーバー自身の出力から読む。番号を決め打ちすると、起動に失敗しても、
 # そのポートに残っていた別のサーバーを相手にテストが通ってしまう。
 set -euo pipefail
+
+go build -o bin/moz-server ./cmd/moz-server
 
 WORK_DIR=$(mktemp -d)
 SERVER_PID=""

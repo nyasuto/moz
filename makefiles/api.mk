@@ -30,11 +30,9 @@ server:
 # REST API Integration Test
 test-api:
 	@echo "🧪 REST API統合テスト実行中..."
-	@go build -o bin/moz-server ./cmd/moz-server
 	@./scripts/with_test_server.sh ./scripts/simple_api_test.sh
 
 # Comprehensive REST API Test (all endpoints)
 test-api-full:
 	@echo "🧪 包括的REST API統合テスト実行中..."
-	@go build -o bin/moz-server ./cmd/moz-server
 	@./scripts/with_test_server.sh ./scripts/test_rest_api.sh
