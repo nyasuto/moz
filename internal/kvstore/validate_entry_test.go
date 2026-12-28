@@ -9,8 +9,8 @@ import (
 
 func TestPutAcceptsOnlyWhatCanBeReadBack(t *testing.T) {
 	const key = "key"
-	longest := strings.Repeat("x", maxEntrySize-len(key)-len("\t\n"))
-	longestKey := strings.Repeat("k", maxEntrySize-len("\t__DELETED__\n"))
+	longest := strings.Repeat("x", MaxEntrySize-len(key)-len("\t\n"))
+	longestKey := strings.Repeat("k", MaxEntrySize-len("\t__DELETED__\n"))
 
 	tests := []struct {
 		name, key, value string
@@ -36,6 +36,7 @@ func TestPutAcceptsOnlyWhatCanBeReadBack(t *testing.T) {
 		{"trailing full-width space", key, "apple\u3000", false},
 		{"deletion marker", key, "__DELETED__", false},
 		{"deletion marker and space", key, "__DELETED__ ", false},
+		{"key that starts like a binary file", "MOZB12345678\x01", "apple", true},
 		{"text containing the marker", key, "not __DELETED__", true},
 		{"empty key", "", "apple", false},
 		{"leading space in key", " key", "apple", false},

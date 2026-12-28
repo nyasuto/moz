@@ -74,13 +74,14 @@ func TestOpenKeepsDataAtGivenPath(t *testing.T) {
 func TestOpenRejectsUnusablePath(t *testing.T) {
 	dir := t.TempDir()
 	dangling := filepath.Join(dir, "dangling.log")
-	if err := os.Symlink(filepath.Join(dir, "unmounted", "store.log"), dangling); err != nil {
+	if err := os.Symlink(filepath.Join(dir, "missing.log"), dangling); err != nil {
 		t.Fatal(err)
 	}
 	for name, path := range map[string]string{
 		"missing directory":   filepath.Join(dir, "missing", "store.log"),
 		"path is a directory": dir,
 		"dangling link":       dangling,
+		"device":              os.DevNull,
 	} {
 		if _, err := Open(path, noCompaction, StorageConfig{}); err == nil {
 			t.Errorf("%s: Open succeeded, want an error", name)
@@ -88,12 +89,21 @@ func TestOpenRejectsUnusablePath(t *testing.T) {
 	}
 }
 
+func binaryLog(t *testing.T, key, value string) string {
+	t.Helper()
+	var log strings.Builder
+	if _, err := NewBinaryEntry(BinaryOpPut, []byte(key), []byte(value)).WriteTo(&log); err != nil {
+		t.Fatal(err)
+	}
+	return log.String()
+}
+
 // A mistyped path must not cost the operator the file that it points to.
 func TestOpenLeavesOtherFilesAlone(t *testing.T) {
 	tests := []struct{ name, contents string }{
-		{"binary format", string(BinaryMagicNumber[:]) + "\x01\x02\x03"},
+		{"binary format", binaryLog(t, "key", "with\ttab\n")},
 		{"one line without a newline", `{"name": "package"}`},
-		{"one entry without a newline", "a\t1"},
+		{"old entry without a key", "a\t1\nPUT  x y\n"},
 		{"indented JSON", "{\n\t\"name\": \"package\"\n}\n"},
 		{"text after valid entries", "a\t1\nnot an entry\nb\t2\ntorn"},
 		{"line too long to read", "a\t1\nk\t" + strings.Repeat("x", 1<<20) + "\n"},
@@ -120,6 +130,9 @@ func TestOpenSetsIncompleteEntryAside(t *testing.T) {
 		{"complete", complete, complete, ""},
 		{"torn last entry", complete + "c\t{\"field\":", complete, "c\t{\"field\":\n"},
 		{"torn key", complete + "c", complete, "c\n"},
+		{"torn first entry", "a\t1", "", "a\t1\n"},
+		{"key that starts like a binary file", "MOZB-12345678\t1\nc", "MOZB-12345678\t1\n", "c\n"},
+		{"entries without a value from old versions", "a\t\nb\t \n", "a\t\nb\t \n", ""},
 		{"torn long entry", complete + strings.Repeat("x", 10000), complete, strings.Repeat("x", 10000) + "\n"},
 	}
 	for _, tt := range tests {
@@ -142,6 +155,70 @@ func TestOpenSetsIncompleteEntryAside(t *testing.T) {
 				t.Errorf("entry written after repair: Get = %q, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestOpenKeepsEarlierIncompleteEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.log")
+	for _, contents := range []string{"a\t1\nb\tfirst", "a\t1\nb\tsecond"} {
+		writeFile(t, path, contents)
+		if err := openTestStore(t, path, true).Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readFile(t, path+".incomplete"); got != "b\tfirst\nb\tsecond\n" {
+		t.Errorf("set aside %q", got)
+	}
+}
+
+// The entry must be safe in its new place before it is removed from the old one.
+func TestOpenSyncsRepairInOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.log")
+	writeFile(t, path, "a\t1\nb\t2")
+	var steps []string
+	hookSync(t,
+		func(f *os.File) error {
+			steps = append(steps, filepath.Base(f.Name())+" with "+readFile(t, path))
+			return nil
+		},
+		func(string) error { steps = append(steps, "dir with "+readFile(t, path)); return nil })
+
+	openTestStore(t, path, true)
+	want := []string{"store.log.incomplete with a\t1\nb\t2", "dir with a\t1\nb\t2", "store.log with a\t1\n"}
+	if strings.Join(steps, "|") != strings.Join(want, "|") {
+		t.Errorf("syncs = %q, want %q", steps, want)
+	}
+}
+
+func TestFilesNextToDataDoNotFollowLinks(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other")
+	writeFile(t, other, "other")
+	path := filepath.Join(dir, "store.log")
+	for _, suffix := range []string{".tmp", ".incomplete"} {
+		if err := os.Symlink(other, path+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile(t, path, "a\t1\n")
+	store := openTestStore(t, path, true)
+	if err := store.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "a\t1\ntorn")
+	if _, err := Open(path, noCompaction, StorageConfig{}); err == nil {
+		t.Error("Open succeeded although the incomplete entry cannot be set aside")
+	}
+
+	if got := readFile(t, path); got != "a\t1\ntorn" {
+		t.Errorf("data file = %q", got)
+	}
+	if got := readFile(t, other); got != "other" {
+		t.Errorf("linked file = %q", got)
 	}
 }
 
@@ -272,7 +349,7 @@ func TestCompactSyncsBeforeAndAfterRename(t *testing.T) {
 func TestCompactKeepsLinkAndMode(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "store.log")
 	writeFile(t, target, "a\t1\na\t2\n")
-	if err := os.Chmod(target, 0640); err != nil {
+	if err := os.Chmod(target, 0666); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(t.TempDir(), "link.log")
@@ -290,8 +367,8 @@ func TestCompactKeepsLinkAndMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0640 {
-		t.Errorf("mode after compaction = %o, want 640", perm)
+	if perm := info.Mode().Perm(); perm != 0666 {
+		t.Errorf("mode after compaction = %o, want 666", perm)
 	}
 }
 

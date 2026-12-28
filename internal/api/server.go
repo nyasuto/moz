@@ -12,8 +12,8 @@ import (
 
 // maxBodySize limits what a client can make the server hold in memory, even
 // before it has logged in. It leaves room for the largest entry that the store
-// accepts with every character escaped.
-const maxBodySize = 1024 * 1024
+// accepts with every byte escaped, which takes up to six times the space.
+const maxBodySize = 16 * kvstore.MaxEntrySize
 
 // Config holds the server settings.
 type Config struct {
@@ -94,7 +94,12 @@ func (s *Server) Start() error {
 		return err
 	}
 	fmt.Printf("moz-server listening on %s\n", listener.Addr())
-	server := &http.Server{Handler: s.router, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{
+		Handler:           s.router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second, // Also for a body that never ends
+		IdleTimeout:       2 * time.Minute,
+	}
 	return server.Serve(listener)
 }
 

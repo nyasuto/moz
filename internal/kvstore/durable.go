@@ -3,6 +3,7 @@ package kvstore
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -141,6 +142,14 @@ func prepareLogFile(path string) (err error) {
 		}
 	}()
 
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to check data file: %w", err)
+	}
+	if isBinaryLog(file, info.Size()) {
+		return fmt.Errorf("%s is in binary format, convert it to text first", path)
+	}
+
 	end, incomplete, err := checkEntries(file)
 	if err != nil {
 		return fmt.Errorf("%s was left unchanged: %w", path, err)
@@ -148,14 +157,17 @@ func prepareLogFile(path string) (err error) {
 	if len(incomplete) == 0 {
 		return nil
 	}
-	if end == 0 {
-		return fmt.Errorf("%s was left unchanged: it has no complete entry, so it is probably not a moz text file; "+
-			"if it is, end the last line with a newline or remove the file", path)
-	}
 
 	aside := path + ".incomplete"
 	log.Printf("Warning: moving an incomplete entry (%d bytes) from the end of %s to %s", len(incomplete), path, aside)
-	if err := writeSynced(aside, os.O_APPEND, 0600, append(incomplete, '\n')); err != nil {
+	if info, err := os.Lstat(aside); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("failed to set incomplete entry aside: not a regular file: %s", aside)
+	}
+	asideFile, err := os.OpenFile(aside, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600) // #nosec G304 - derived from the data file path
+	if err != nil {
+		return fmt.Errorf("failed to set incomplete entry aside: %w", err)
+	}
+	if err := writeAndClose(asideFile, append(incomplete, '\n')); err != nil {
 		return fmt.Errorf("failed to set incomplete entry aside: %w", err)
 	}
 	if err := syncDir(filepath.Dir(aside)); err != nil {
@@ -170,31 +182,54 @@ func prepareLogFile(path string) (err error) {
 	return nil
 }
 
+// isBinaryLog reports whether the file starts with a complete binary entry. The
+// magic number alone does not tell, because a text key can start with it too.
+func isBinaryLog(file io.ReaderAt, size int64) bool {
+	header := make([]byte, BinaryMagicSize+BinaryHeaderSize)
+	if _, err := file.ReadAt(header, 0); err != nil || !bytes.HasPrefix(header, BinaryMagicNumber[:]) {
+		return false
+	}
+	// Do not make room for the huge entry that text would seem to announce
+	valueLength := int64(binary.LittleEndian.Uint32(header[BinaryMagicSize+8+1+2:]))
+	if valueLength > size {
+		return false
+	}
+	_, err := ReadBinaryEntry(io.NewSectionReader(file, 0, size))
+	return err == nil
+}
+
 // checkEntries reads a text log and returns the offset after its last complete
-// line, and what follows it. It fails on a line that is not an entry. The reader
-// skips such lines, so the next compaction would delete them.
+// line, and what follows it. It fails on a line that moz cannot have written.
+// The reader skips such lines, so the next compaction would delete them.
 func checkEntries(file io.Reader) (end int64, incomplete []byte, err error) {
-	reader := bufio.NewReaderSize(file, maxEntrySize)
+	reader := bufio.NewReaderSize(file, MaxEntrySize)
 	for number := 1; ; number++ {
 		line, err := reader.ReadSlice('\n')
-		if number == 1 && bytes.HasPrefix(line, BinaryMagicNumber[:]) {
-			return 0, nil, errors.New("it is in binary format, convert it to text first")
-		}
 		switch {
+		case err == io.EOF && number == 1 && len(line) > 0 && !looksLikeEntry(line):
+			return 0, nil, errors.New("it is not a moz text file")
 		case err == io.EOF:
 			return end, line, nil
 		case errors.Is(err, bufio.ErrBufferFull):
-			return 0, nil, fmt.Errorf("line %d is longer than %d bytes", number, maxEntrySize)
+			return 0, nil, fmt.Errorf("line %d is longer than %d bytes", number, MaxEntrySize)
 		case err != nil:
 			return 0, nil, fmt.Errorf("failed to read it: %w", err)
-		}
-		if len(bytes.TrimSpace(line)) > 0 {
-			if _, err := parseEntry(string(line)); err != nil {
-				return 0, nil, fmt.Errorf("line %d is not an entry", number)
-			}
+		case !looksLikeEntry(line):
+			return 0, nil, fmt.Errorf("line %d is not a moz entry; correct or delete it if this is a moz text file", number)
 		}
 		end += int64(len(line))
 	}
+}
+
+// looksLikeEntry reports whether moz can have written the line, which may be cut
+// off. Any line with a tab passes, even one that the reader skips: earlier
+// versions and the shell version write "key\t" for an empty value.
+func looksLikeEntry(line []byte) bool {
+	if bytes.Contains(line, []byte("\t")) || len(bytes.TrimSpace(line)) == 0 {
+		return true
+	}
+	_, err := parseEntry(string(line))
+	return err == nil
 }
 
 // appendEntry appends one entry to the log file and returns its offset. With
@@ -268,7 +303,7 @@ func (kv *KVStore) replaceLogFile(entries []byte) error {
 	}
 
 	tempFile := kv.logFile + ".tmp"
-	if err := writeSynced(tempFile, os.O_TRUNC, perm, entries); err != nil {
+	if err := writeTempFile(tempFile, perm, entries); err != nil {
 		_ = os.Remove(tempFile) // Best effort cleanup
 		return fmt.Errorf("failed to write temp file: %w", err)
 	}
@@ -280,25 +315,32 @@ func (kv *KVStore) replaceLogFile(entries []byte) error {
 	return kv.syncLogDir()
 }
 
-// writeSynced writes data to the file at path and flushes it to disk. The mode
-// is os.O_TRUNC to replace the contents or os.O_APPEND to add to them.
-func writeSynced(path string, mode int, perm os.FileMode, data []byte) (err error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|mode, perm) // #nosec G304 - derived from the data file path
+// writeTempFile creates the file at path. It replaces what a compaction that was
+// cut off left there, and does not follow a link.
+func writeTempFile(path string, perm os.FileMode, data []byte) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600) // #nosec G304 - derived from the data file path
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if closeErr := file.Close(); err == nil {
-			err = closeErr
-		}
-	}()
+	if err := file.Chmod(perm); err != nil { // Unlike the mode above, not subject to the umask
+		_ = file.Close()
+		return err
+	}
+	return writeAndClose(file, data)
+}
 
-	// The file may exist already, and new files are subject to the umask
-	if err := file.Chmod(perm); err != nil {
-		return err
-	}
+// writeAndClose writes data to file, flushes it to disk and closes the file.
+func writeAndClose(file *os.File, data []byte) error {
 	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
 		return err
 	}
-	return syncFile(file)
+	if err := syncFile(file); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }

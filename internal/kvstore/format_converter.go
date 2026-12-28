@@ -60,32 +60,20 @@ func (fc *FormatConverter) TextToBinary() error {
 	defer func() { _ = binaryF.Close() }()
 
 	scanner := bufio.NewScanner(textF)
-	scanner.Buffer(nil, maxEntrySize)
+	scanner.Buffer(nil, MaxEntrySize)
 	entryCount := 0
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 
-		// Parse text format: key\tvalue or key\t__DELETED__
-		parts := strings.Split(line, "\t")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid text format at line: %s", line)
+		textEntry, err := parseEntry(line)
+		if err != nil {
+			return fmt.Errorf("invalid text format: %w", err)
 		}
-
-		key := parts[0]
-		value := parts[1]
-
-		var entry *BinaryEntry
-		if value == "__DELETED__" {
-			// Delete operation
-			entry = NewBinaryEntry(BinaryOpDelete, []byte(key), []byte(""))
-		} else {
-			// Put operation
-			entry = NewBinaryEntry(BinaryOpPut, []byte(key), []byte(value))
-		}
+		entry := TextEntryToBinary(textEntry.Key, textEntry.Value)
 
 		// Write binary entry
 		if _, err := entry.WriteTo(binaryF); err != nil {
@@ -138,7 +126,7 @@ func (fc *FormatConverter) BinaryToText() error {
 		// Convert to text format
 		var line string
 		if entry.IsDeleted() {
-			line = fmt.Sprintf("%s\t__DELETED__\n", string(entry.Key))
+			line = fmt.Sprintf("%s\t%s\n", string(entry.Key), deletionMarker)
 		} else {
 			line = fmt.Sprintf("%s\t%s\n", string(entry.Key), string(entry.Value))
 		}
@@ -161,7 +149,7 @@ func (fc *FormatConverter) BinaryToText() error {
 
 // TextEntryToBinary converts a single text entry to binary entry
 func TextEntryToBinary(key, value string) *BinaryEntry {
-	if value == "__DELETED__" {
+	if IsDeleted(value) {
 		return NewBinaryEntry(BinaryOpDelete, []byte(key), []byte(""))
 	}
 	return NewBinaryEntry(BinaryOpPut, []byte(key), []byte(value))
@@ -170,7 +158,7 @@ func TextEntryToBinary(key, value string) *BinaryEntry {
 // BinaryEntryToText converts a binary entry to text format string
 func BinaryEntryToText(entry *BinaryEntry) string {
 	if entry.IsDeleted() {
-		return fmt.Sprintf("%s\t__DELETED__", string(entry.Key))
+		return fmt.Sprintf("%s\t%s", string(entry.Key), deletionMarker)
 	}
 	return fmt.Sprintf("%s\t%s", string(entry.Key), string(entry.Value))
 }

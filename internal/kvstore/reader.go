@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-// maxEntrySize is the longest line that the reader accepts, including the tab
-// and the newline.
-const maxEntrySize = 64 * 1024
+// MaxEntrySize is the longest line in bytes that the reader accepts, including
+// the tab and the newline. The limit on request bodies in internal/api follows it.
+const MaxEntrySize = 64 * 1024
 
 // deletionMarker is the value that marks a key as deleted.
 const deletionMarker = "__DELETED__"
@@ -97,8 +97,8 @@ func (lr *LogReader) ReadAllEntries() ([]LogEntry, error) {
 		defer lr.pools.PutBuffer(scanBuffer)
 
 		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < maxEntrySize {
-			scanBuffer = make([]byte, 0, maxEntrySize) // 64KB scan buffer
+		if cap(scanBuffer) < MaxEntrySize {
+			scanBuffer = make([]byte, 0, MaxEntrySize) // 64KB scan buffer
 		}
 		scanner.Buffer(scanBuffer, cap(scanBuffer))
 	}
@@ -147,8 +147,8 @@ func (lr *LogReader) parseLogFile(reader io.Reader) (map[string]string, error) {
 		defer lr.pools.PutBuffer(scanBuffer)
 
 		// Resize buffer if needed for scanner
-		if cap(scanBuffer) < maxEntrySize {
-			scanBuffer = make([]byte, 0, maxEntrySize) // 64KB scan buffer
+		if cap(scanBuffer) < MaxEntrySize {
+			scanBuffer = make([]byte, 0, MaxEntrySize) // 64KB scan buffer
 		}
 		scanner.Buffer(scanBuffer, cap(scanBuffer))
 	}
@@ -191,7 +191,9 @@ func (lr *LogReader) parseLine(line string) (LogEntry, error) {
 }
 
 // parseEntry is the only definition of what a line of the log file means.
-// ValidateEntry and Open use it too, so that what they accept is what is read.
+// ValidateEntry uses it too, so that what it accepts is what is read. So does
+// Open: rejecting more lines here can keep a store with existing data from
+// opening.
 // White space around the line is ignored. Supports both formats:
 // - TAB-delimited: key\tvalue (legacy format)
 // - Space-delimited: PUT key value or DEL key (new format)
@@ -218,6 +220,9 @@ func parseEntry(line string) (LogEntry, error) {
 
 	operation := parts[0]
 	key := parts[1]
+	if key == "" {
+		return LogEntry{}, fmt.Errorf("missing key: %s", line) // Compaction could not write it back
+	}
 
 	switch operation {
 	case "PUT":
@@ -242,7 +247,8 @@ func parseEntry(line string) (LogEntry, error) {
 // format cannot hold.
 var ErrInvalidEntry = errors.New("invalid entry")
 
-// ValidateKey checks if a key can be written to the log file and deleted again
+// ValidateKey checks if a key can be used in a deletion entry. That is not enough
+// for writing it with a value; use ValidateEntry there.
 func ValidateKey(key string) error {
 	if strings.Contains(key, "\t") {
 		return fmt.Errorf("%w: key cannot contain tab characters: %s", ErrInvalidEntry, key)
@@ -275,8 +281,8 @@ func ValidateEntry(key, value string) error {
 // validateSize checks the length of the entry's line. A line longer than the
 // read buffer would make the whole file unreadable.
 func validateSize(key, value string) error {
-	if size := len(key) + len(value) + len("\t\n"); size > maxEntrySize {
-		return fmt.Errorf("%w: key and value are too large: %d bytes, limit %d", ErrInvalidEntry, size, maxEntrySize)
+	if size := len(key) + len(value) + len("\t\n"); size > MaxEntrySize {
+		return fmt.Errorf("%w: key and value are too large: %d bytes, limit %d", ErrInvalidEntry, size, MaxEntrySize)
 	}
 	return nil
 }

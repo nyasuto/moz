@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nyasuto/moz/internal/kvstore"
 )
 
 var testAuth = AuthConfig{Username: "admin", Password: "password"}
@@ -311,6 +312,40 @@ func TestStorageFailureIsNotASuccess(t *testing.T) {
 		if status != http.StatusInternalServerError || !strings.Contains(body, method+"_FAILED") {
 			t.Errorf("%s = %d %s, want 500 %s_FAILED", method, status, body, method)
 		}
+	}
+}
+
+// The key must be loaded before the storage fails, so that the failure is in the
+// write and not in the check for an existing key.
+func TestFailedPutIfAbsentIsNotASuccess(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{DataPath: filepath.Join(dir, "test.log"), Auth: testAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.store.Close()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest("PUT", "/api/v1/kv/key-1", strings.NewReader(`{"value":"apple"}`))
+	req.Header.Set("Authorization", "Bearer "+getAuthToken(t, server))
+	req.Header.Set("If-None-Match", "*")
+	resp := httptest.NewRecorder()
+	server.router.ServeHTTP(resp, req)
+	if resp.Code != http.StatusInternalServerError {
+		t.Errorf("PUT = %d %s, want 500", resp.Code, resp.Body.String())
+	}
+}
+
+func TestLargestEntryFitsIntoBody(t *testing.T) {
+	size := kvstore.MaxEntrySize - len("key-1\t\n")
+	body := `{"value":"` + strings.Repeat(`\u0001`, size) + `"}`
+	if status, response := sendWithToken(t, newTestServer(t), "PUT", "/api/v1/kv/key-1", body); status != http.StatusOK {
+		t.Errorf("PUT = %d %.200s, want 200", status, response)
 	}
 }
 

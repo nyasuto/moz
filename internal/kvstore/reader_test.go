@@ -169,6 +169,9 @@ func TestLogReader_parseLine_TABFormat(t *testing.T) {
 		// White space around the line is dropped, and the tab with it
 		{"key\t", LogEntry{}, true},
 		{"\tvalue", LogEntry{}, true},
+		// Compaction could not write an entry without a key back
+		{"PUT  value", LogEntry{}, true},
+		{"DEL  key", LogEntry{}, true},
 	}
 
 	for _, test := range tests {
