@@ -8,6 +8,14 @@ import (
 	"syscall"
 )
 
+// copyOwner gives file the owner and group in info. It is best effort, because
+// usually only root may do that.
+func copyOwner(file *os.File, info os.FileInfo) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		_ = file.Chown(int(stat.Uid), int(stat.Gid))
+	}
+}
+
 // tryLock takes an exclusive lock that lasts until the file is closed or the
 // process ends. It returns ErrInUse if another open file holds the lock.
 func tryLock(file *os.File) error {

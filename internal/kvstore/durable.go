@@ -37,6 +37,10 @@ func fsyncDir(dir string) error {
 	return d.Close()
 }
 
+// ErrReadOnly is wrapped by the errors for changing a store that was made with
+// StorageConfig.ReadOnly.
+var ErrReadOnly = errors.New("store is read-only")
+
 // ErrInUse is wrapped by Open when another store has the file open.
 var ErrInUse = errors.New("data file is in use by another process")
 
@@ -115,7 +119,7 @@ func resolveDataFile(path string) (string, error) {
 // The lock is on a separate file, which stays behind, because compaction
 // replaces the data file.
 func lockDataFile(path string) (*os.File, error) {
-	file, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
+	file, err := openLockFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open lock file: %w", err)
 	}
@@ -124,6 +128,38 @@ func lockDataFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("failed to lock %s: %w", path, err)
 	}
 	return file, nil
+}
+
+// openLockFile opens the lock file of the data file at path. Whoever can write to
+// the data file must be able to lock it, whichever user creates the lock file.
+func openLockFile(path string) (*os.File, error) {
+	lockPath := path + ".lock"
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
+	if os.IsExist(err) {
+		return os.OpenFile(lockPath, os.O_RDWR, 0600) // #nosec G304 - derived from the data file path
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := copyAccess(file, path); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// copyAccess gives file the permissions of the file at path, if that exists, and
+// its owner, if this process may do that.
+func copyAccess(file *os.File, path string) error {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	copyOwner(file, info)
+	return file.Chmod(info.Mode().Perm()) // Unlike the mode of OpenFile, not subject to the umask
 }
 
 // prepareLogFile creates the file at path if needed, checks that it is a text
@@ -238,6 +274,10 @@ func looksLikeEntry(line []byte) bool {
 // reappears after a restart nor damages the next entry.
 // The caller must hold kv.mu.
 func (kv *KVStore) appendEntry(entry string) (int64, error) {
+	if kv.storageConfig.ReadOnly {
+		return 0, ErrReadOnly
+	}
+
 	file, err := os.OpenFile(kv.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return 0, fmt.Errorf("failed to open log file: %w", err)
@@ -297,27 +337,35 @@ func (kv *KVStore) syncLogDir() error {
 // write here would lose the whole store and not just the latest entries.
 // The caller must hold kv.mu.
 func (kv *KVStore) replaceLogFile(entries []byte) error {
-	perm := os.FileMode(0600)
-	if info, err := os.Stat(kv.logFile); err == nil {
-		perm = info.Mode().Perm()
-	}
-
-	tempFile := kv.logFile + ".tmp"
-	if err := writeTempFile(tempFile, perm, entries); err != nil {
-		_ = os.Remove(tempFile) // Best effort cleanup
-		return fmt.Errorf("failed to write temp file: %w", err)
+	if kv.storageConfig.ReadOnly {
+		return ErrReadOnly
 	}
 	kv.dirSynced = false
-	if err := os.Rename(tempFile, kv.logFile); err != nil {
-		_ = os.Remove(tempFile) // Best effort cleanup
-		return fmt.Errorf("failed to replace log file: %w", err)
+	if err := replaceFile(kv.logFile, entries); err != nil {
+		return err
 	}
 	return kv.syncLogDir()
 }
 
-// writeTempFile creates the file at path. It replaces what a compaction that was
-// cut off left there, and does not follow a link.
-func writeTempFile(path string, perm os.FileMode, data []byte) error {
+// replaceFile atomically replaces the file at path, or creates it. If it fails,
+// the old file is unchanged. The caller must hold the file's lock, and sync the
+// directory afterwards.
+func replaceFile(path string, data []byte) error {
+	tempFile := path + ".tmp"
+	if err := writeTempFile(tempFile, path, data); err != nil {
+		_ = os.Remove(tempFile) // Best effort cleanup
+		return fmt.Errorf("failed to write temp file: %w", err)
+	}
+	if err := os.Rename(tempFile, path); err != nil {
+		_ = os.Remove(tempFile) // Best effort cleanup
+		return fmt.Errorf("failed to replace %s: %w", path, err)
+	}
+	return nil
+}
+
+// writeTempFile creates the file at path, to replace target. It overwrites what
+// an attempt that was cut off left there, and does not follow a link.
+func writeTempFile(path, target string, data []byte) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -325,7 +373,7 @@ func writeTempFile(path string, perm os.FileMode, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := file.Chmod(perm); err != nil { // Unlike the mode above, not subject to the umask
+	if err := copyAccess(file, target); err != nil {
 		_ = file.Close()
 		return err
 	}

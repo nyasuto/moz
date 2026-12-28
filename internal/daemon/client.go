@@ -11,8 +11,7 @@ import (
 )
 
 // ErrRejected is wrapped by the errors that the daemon itself reports, as opposed
-// to failures to reach it. The daemon has handled such a command: running it
-// again without the daemon would not help.
+// to failures to reach it. The daemon has handled such a command.
 var ErrRejected = errors.New("daemon error")
 
 // Client represents a daemon client

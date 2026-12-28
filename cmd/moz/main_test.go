@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -42,7 +43,8 @@ func mozCommand(t *testing.T, dir string, args ...string) *exec.Cmd {
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], args...)
 	cmd.Dir = dir
-	cmd.Env = []string{"MOZ_TEST_PROCESS=1", "TMPDIR=" + dir}
+	cmd.Env = []string{"MOZ_TEST_PROCESS=1", "TMPDIR=" + dir,
+		"GORACE=atexit_sleep_ms=0"} // Otherwise each process waits a second with -race
 	return cmd
 }
 
@@ -82,12 +84,18 @@ func TestWritesFailWhileFileIsInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := readFile(t, path)
+	if err := os.WriteFile(filepath.Join(dir, "moz.bin"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	writes := map[string][]string{
 		"put":            {"put", "b", "2"},
 		"del":            {"del", "a"},
 		"compact":        {"compact"},
-		"batch":          {"batch", "get", "a", "put", "b", "2"},
+		"batch put":      {"batch", "get", "a", "put", "b", "2"},
+		"batch del":      {"batch", "del", "a"},
+		"batch compact":  {"batch", "compact"},
+		"convert":        {"convert", "binary", "text"},
 		"daemon":         {"daemon", "start"},
 		"pool":           {"pool", "test", "1", "1"},
 		"symbolic links": {"put", "b", "2"},
@@ -170,6 +178,10 @@ func TestCompactionFinishesBeforeExit(t *testing.T) {
 	if got := readFile(t, filepath.Join(dir, "moz.log")); got != "" {
 		t.Errorf("file = %q, want it compacted", got)
 	}
+	mustMoz(t, dir, "batch", "put", "a", "1", "del", "a")
+	if got := readFile(t, filepath.Join(dir, "moz.log")); got != "" {
+		t.Errorf("file after batch = %q, want it compacted", got)
+	}
 }
 
 func TestBinaryFormatDoesNotDamageConvertedFile(t *testing.T) {
@@ -191,9 +203,36 @@ func TestBinaryFormatDoesNotDamageConvertedFile(t *testing.T) {
 	}
 }
 
+func TestIncompleteCommandDoesNotTouchTheFile(t *testing.T) {
+	dir := workDir(t)
+	path := filepath.Join(dir, "moz.log")
+	const torn = "a\t1\nb\t{torn"
+	if err := os.WriteFile(path, []byte(torn), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"put", "a"}, {"del"}} {
+		if output, ok := moz(t, dir, args...); ok || !strings.Contains(output, "Usage:") {
+			t.Errorf("moz %v: success = %v, output = %q", args, ok, output)
+		}
+	}
+	if got := readFile(t, path); got != torn {
+		t.Errorf("file = %q, want it unchanged", got)
+	}
+}
+
+func TestPartitionedPutIsStored(t *testing.T) {
+	dir := workDir(t)
+	mustMoz(t, dir, "--partitions=4", "put", "a", "1")
+	if got := mustMoz(t, dir, "--partitions=4", "get", "a"); !strings.HasSuffix(got, "\n1\n") {
+		t.Errorf("get a = %q", got)
+	}
+}
+
 func TestDaemonOwnsTheFile(t *testing.T) {
 	dir := workDir(t)
 	daemon := mozCommand(t, dir, "daemon", "start")
+	var daemonOutput bytes.Buffer
+	daemon.Stderr = &daemonOutput
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +245,9 @@ func TestDaemonOwnsTheFile(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("daemon did not start")
+			_ = daemon.Process.Kill()
+			_ = daemon.Wait()
+			t.Fatalf("daemon did not start: %s", daemonOutput.String())
 		}
 	}
 
@@ -214,10 +255,25 @@ func TestDaemonOwnsTheFile(t *testing.T) {
 	if got := mustMoz(t, dir, "get", "a"); got != "1\n" {
 		t.Errorf("get a = %q", got)
 	}
+	html := strings.Repeat("<", kvstore.MaxEntrySize-100) // Six times as long in JSON
+	mustMoz(t, dir, "put", "html", html)
+	if got := mustMoz(t, dir, "get", "html"); got != html+"\n" {
+		t.Errorf("get html returned %d bytes, want %d", len(got), len(html)+1)
+	}
 	if output, ok := moz(t, dir, "--local", "put", "b", "2"); ok || !strings.Contains(output, "in use by another process") {
 		t.Errorf("local put: success = %v, output = %q", ok, output)
 	}
 	if output, ok := moz(t, dir, "del", "missing"); ok || !strings.Contains(output, "key not found") {
 		t.Errorf("del of a missing key: success = %v, output = %q", ok, output)
+	}
+
+	other := workDir(t)
+	if err := os.WriteFile(filepath.Join(other, "moz.log"), []byte("local\tx\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	get := mozCommand(t, other, "get", "local")
+	get.Env = append(get.Env, "TMPDIR="+dir)
+	if output, err := get.CombinedOutput(); err != nil || string(output) != "x\n" {
+		t.Errorf("get from another directory = %q, %v", output, err)
 	}
 }

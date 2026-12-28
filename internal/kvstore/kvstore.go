@@ -46,6 +46,10 @@ type StorageConfig struct {
 	// SyncWrites flushes each write to disk before reporting success. Entries
 	// are only safe across a crash if the store is also opened with Open.
 	SyncWrites bool
+
+	// ReadOnly makes every write fail with ErrReadOnly. Set it on stores made by
+	// NewWithConfig for files that another process may be using.
+	ReadOnly bool
 }
 
 type KVStore struct {

@@ -15,6 +15,10 @@ import (
 	"github.com/nyasuto/moz/internal/kvstore"
 )
 
+// maxRequestSize leaves room for the largest entry that the store accepts. JSON
+// can take six bytes for one, as in \u003c.
+const maxRequestSize = 8 * kvstore.MaxEntrySize
+
 // DaemonManager manages the background daemon process
 type DaemonManager struct {
 	store      *kvstore.KVStore
@@ -165,6 +169,7 @@ func (d *DaemonManager) handleConnection(conn net.Conn) {
 	}
 
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(nil, maxRequestSize)
 	encoder := json.NewEncoder(conn)
 
 	for scanner.Scan() {

@@ -2,6 +2,7 @@ package kvstore
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -43,107 +44,108 @@ func NewFormatConverter(textFile, binaryFile string) *FormatConverter {
 	}
 }
 
-// TextToBinary converts text format log to binary format
+// TextToBinary converts text format log to binary format. It fails with ErrInUse
+// if a store made by Open uses one of the files, and leaves an existing binary
+// file as it was if it fails for any reason.
 func (fc *FormatConverter) TextToBinary() error {
-	// Open text file for reading
-	textF, err := os.Open(fc.textFile)
-	if err != nil {
-		return fmt.Errorf("failed to open text file %s: %w", fc.textFile, err)
-	}
-	defer func() { _ = textF.Close() }()
+	return convertFile(fc.textFile, fc.binaryFile, func(source io.Reader, target *bytes.Buffer) error {
+		scanner := bufio.NewScanner(source)
+		scanner.Buffer(nil, MaxEntrySize)
+		entryCount := 0
 
-	// Create binary file for writing
-	binaryF, err := os.Create(fc.binaryFile)
-	if err != nil {
-		return fmt.Errorf("failed to create binary file %s: %w", fc.binaryFile, err)
-	}
-	defer func() { _ = binaryF.Close() }()
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
 
-	scanner := bufio.NewScanner(textF)
-	scanner.Buffer(nil, MaxEntrySize)
-	entryCount := 0
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
-			continue
+			textEntry, err := parseEntry(line)
+			if err != nil {
+				return fmt.Errorf("invalid text format: %w", err)
+			}
+			entry := TextEntryToBinary(textEntry.Key, textEntry.Value)
+			if _, err := entry.WriteTo(target); err != nil {
+				return fmt.Errorf("failed to write binary entry: %w", err)
+			}
+			entryCount++
+		}
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("error reading text file: %w", err)
 		}
 
-		textEntry, err := parseEntry(line)
-		if err != nil {
-			return fmt.Errorf("invalid text format: %w", err)
-		}
-		entry := TextEntryToBinary(textEntry.Key, textEntry.Value)
-
-		// Write binary entry
-		if _, err := entry.WriteTo(binaryF); err != nil {
-			return fmt.Errorf("failed to write binary entry: %w", err)
-		}
-
-		entryCount++
-	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("error reading text file: %w", err)
-	}
-
-	// Ensure all data is written to disk before returning
-	if err := binaryF.Sync(); err != nil {
-		return fmt.Errorf("failed to sync binary file: %w", err)
-	}
-
-	fmt.Printf("Successfully converted %d entries from text to binary format\n", entryCount)
-	return nil
+		fmt.Printf("Converting %d entries from text to binary format\n", entryCount)
+		return nil
+	})
 }
 
-// BinaryToText converts binary format log to text format
+// BinaryToText converts binary format log to text format. It fails in the same
+// way as TextToBinary, and also on an entry that the text format cannot hold.
 func (fc *FormatConverter) BinaryToText() error {
-	// Open binary file for reading
-	binaryF, err := os.Open(fc.binaryFile)
-	if err != nil {
-		return fmt.Errorf("failed to open binary file %s: %w", fc.binaryFile, err)
-	}
-	defer func() { _ = binaryF.Close() }()
+	return convertFile(fc.binaryFile, fc.textFile, func(source io.Reader, target *bytes.Buffer) error {
+		entryCount := 0
 
-	// Create text file for writing
-	textF, err := os.Create(fc.textFile)
-	if err != nil {
-		return fmt.Errorf("failed to create text file %s: %w", fc.textFile, err)
-	}
-	defer func() { _ = textF.Close() }()
-
-	entryCount := 0
-
-	for {
-		entry, err := ReadBinaryEntry(binaryF)
-		if err != nil {
-			if err == io.EOF || err.Error() == "failed to read magic number: EOF" {
-				break
+		for {
+			entry, err := ReadBinaryEntry(source)
+			if err != nil {
+				if err == io.EOF || err.Error() == "failed to read magic number: EOF" {
+					break
+				}
+				return fmt.Errorf("failed to read binary entry: %w", err)
 			}
-			return fmt.Errorf("failed to read binary entry: %w", err)
+
+			if entry.IsDeleted() {
+				err = ValidateKey(string(entry.Key))
+			} else {
+				err = ValidateEntry(string(entry.Key), string(entry.Value))
+			}
+			if err != nil {
+				return fmt.Errorf("entry %d: %w", entryCount+1, err)
+			}
+			target.WriteString(BinaryEntryToText(entry) + "\n")
+			entryCount++
 		}
 
-		// Convert to text format
-		var line string
-		if entry.IsDeleted() {
-			line = fmt.Sprintf("%s\t%s\n", string(entry.Key), deletionMarker)
-		} else {
-			line = fmt.Sprintf("%s\t%s\n", string(entry.Key), string(entry.Value))
-		}
+		fmt.Printf("Converting %d entries from binary to text format\n", entryCount)
+		return nil
+	})
+}
 
-		if _, err := textF.WriteString(line); err != nil {
-			return fmt.Errorf("failed to write text entry: %w", err)
+// convertFile replaces the file at targetPath with what convert makes of the file
+// at sourcePath, while holding the locks of both.
+func convertFile(sourcePath, targetPath string, convert func(source io.Reader, target *bytes.Buffer) error) error {
+	if _, err := os.Stat(sourcePath); err != nil { // Do not leave a lock file for it
+		return fmt.Errorf("failed to find source file: %w", err)
+	}
+	paths := [2]string{sourcePath, targetPath}
+	for i, path := range paths {
+		resolved, err := resolveDataFile(path)
+		if err != nil {
+			return err
 		}
-
-		entryCount++
+		lock, err := lockDataFile(resolved)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = lock.Close() }()
+		paths[i] = resolved
 	}
 
-	// Ensure all data is written to disk before returning
-	if err := textF.Sync(); err != nil {
-		return fmt.Errorf("failed to sync text file: %w", err)
+	source, err := os.Open(paths[0])
+	if err != nil {
+		return fmt.Errorf("failed to open source file: %w", err)
 	}
+	defer func() { _ = source.Close() }()
 
-	fmt.Printf("Successfully converted %d entries from binary to text format\n", entryCount)
+	var target bytes.Buffer
+	if err := convert(bufio.NewReader(source), &target); err != nil {
+		return err
+	}
+	if err := replaceFile(paths[1], target.Bytes()); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(paths[1])); err != nil {
+		return fmt.Errorf("failed to sync data directory: %w", err)
+	}
 	return nil
 }
 
