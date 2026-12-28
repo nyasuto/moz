@@ -42,7 +42,8 @@ func TestPutIfAbsent(t *testing.T) {
 
 func TestPutIfAbsentHasOneWinner(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.log")
-	store, err := Open(path, CompactionConfig{Enabled: true, MaxFileSize: DefaultMaxFileSize, MaxOperations: 5, CompactionRatio: 0.5},
+	// CompactionRatio 0 compacts all the time
+	store, err := Open(path, CompactionConfig{Enabled: true, MaxFileSize: DefaultMaxFileSize, MaxOperations: DefaultMaxOperations, CompactionRatio: 0},
 		StorageConfig{SyncWrites: false})
 	if err != nil {
 		t.Fatal(err)

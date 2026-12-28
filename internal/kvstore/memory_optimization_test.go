@@ -9,6 +9,7 @@ import (
 
 // TestMemoryPoolIntegration tests the memory pool integration
 func TestMemoryPoolIntegration(t *testing.T) {
+	t.Setenv("MOZ_DATA_DIR", t.TempDir())
 	store := New()
 
 	// Test that memory optimizer is enabled
@@ -26,11 +27,14 @@ func TestMemoryPoolIntegration(t *testing.T) {
 		}
 	}
 
+	// The pools are used for reading the file, which a new store does once
+	store = New()
+	if _, err := store.Get("test-key-0"); err != nil {
+		t.Fatalf("Failed to get key: %v", err)
+	}
+
 	// Check that pool statistics are being tracked
 	finalStats := store.GetMemoryStats()
-	if finalStats.PoolStats.LogEntryGets == 0 {
-		t.Error("Expected LogEntry pool usage but got 0 gets")
-	}
 	if finalStats.PoolStats.BufferGets == 0 {
 		t.Error("Expected Buffer pool usage but got 0 gets")
 	}
@@ -239,8 +243,6 @@ func TestDetailedMemoryStats(t *testing.T) {
 	// Verify pool stats have expected structure
 	if poolStats, ok := detailedStats["pool_stats"].(map[string]interface{}); ok {
 		expectedKeys := []string{
-			"log_entry_gets",
-			"log_entry_puts",
 			"buffer_gets",
 			"buffer_puts",
 			"total_allocations",
