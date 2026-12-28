@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -416,5 +418,26 @@ func TestFailedCompactionKeepsData(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
 		t.Errorf("temp file left behind: %v", err)
+	}
+}
+
+// The first to open a new file creates it while the others look for it.
+func TestOpenNewFileAtTheSameTime(t *testing.T) {
+	dir := t.TempDir()
+	for round := range 200 {
+		path := filepath.Join(dir, strconv.Itoa(round))
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				store, err := Open(path, DefaultCompactionConfig(), StorageConfig{Format: "text"})
+				if err == nil {
+					err = store.Close()
+				}
+				if err != nil && !errors.Is(err, ErrInUse) {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
 	}
 }
